@@ -36,9 +36,6 @@ api:
   listen_addr: ":8080"
   web_root: ""
   enable_cors: true
-  auth_token: "whispera_admin_token"
-  admin_username: "admin"
-  admin_password: "admin"
 
 whispera:
   enabled: true
@@ -59,8 +56,3 @@ grpc:
   tls_cert: ""
   tls_key: ""
   extra_ports: []
-
-yadisk:
-  enabled: false
-  oauth_token: ""
-  session_id: ""
