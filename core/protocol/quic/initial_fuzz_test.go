@@ -134,3 +134,28 @@ func TestBuildProbeStaysParseable(t *testing.T) {
 		t.Fatalf("собственный пакет не разбирается: %v", err)
 	}
 }
+
+func TestBuildProbeV2RoundTrips(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	const name = "www.example.com"
+	pkt, err := BuildCamoProbeV2(key, name)
+	if err != nil {
+		t.Fatalf("BuildCamoProbeV2: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(pkt[1:5]); got != 0x6b3343cf {
+		t.Fatalf("v2 probe carries version %#x, want 0x6b3343cf", got)
+	}
+	if (pkt[0]>>4)&0x3 != 0x1 {
+		t.Fatal("v2 Initial must use long-header packet type 1, not v1's 0")
+	}
+	parsed, err := parseQUICInitialClientHello(pkt)
+	if err != nil {
+		t.Fatalf("v2 probe does not round-trip (wrong salt/labels/type): %v", err)
+	}
+	if parsed.sni != name {
+		t.Fatalf("recovered SNI %q from the v2 probe, want %q", parsed.sni, name)
+	}
+}

@@ -17,6 +17,32 @@ import (
 
 var quicV1InitialSalt = []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
 
+var quicV2InitialSalt = []byte{0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9}
+
+type quicVersion struct {
+	number          uint32
+	salt            []byte
+	keyLabel        string
+	ivLabel         string
+	hpLabel         string
+	initialTypeBits byte
+}
+
+var (
+	quicV1 = quicVersion{number: 0x00000001, salt: quicV1InitialSalt, keyLabel: "quic key", ivLabel: "quic iv", hpLabel: "quic hp", initialTypeBits: 0x0}
+	quicV2 = quicVersion{number: 0x6b3343cf, salt: quicV2InitialSalt, keyLabel: "quicv2 key", ivLabel: "quicv2 iv", hpLabel: "quicv2 hp", initialTypeBits: 0x1}
+)
+
+func quicVersionByNumber(n uint32) (quicVersion, bool) {
+	switch n {
+	case quicV1.number:
+		return quicV1, true
+	case quicV2.number:
+		return quicV2, true
+	}
+	return quicVersion{}, false
+}
+
 const (
 	quicFrameTypePadding = 0x00
 	quicFrameTypeCrypto  = 0x06
@@ -40,17 +66,17 @@ func hkdfExpandLabelQUIC(secret, context []byte, label string, length int) []byt
 	return out
 }
 
-func quicInitialSecrets(dcid []byte) (clientSecret, serverSecret []byte) {
-	initialSecret := hkdf.Extract(sha256.New, dcid, quicV1InitialSalt)
+func quicInitialSecrets(dcid []byte, v quicVersion) (clientSecret, serverSecret []byte) {
+	initialSecret := hkdf.Extract(sha256.New, dcid, v.salt)
 	clientSecret = hkdfExpandLabelQUIC(initialSecret, nil, "client in", sha256.Size)
 	serverSecret = hkdfExpandLabelQUIC(initialSecret, nil, "server in", sha256.Size)
 	return
 }
 
-func quicKeyIVHP(secret []byte) (key, iv, hp []byte) {
-	key = hkdfExpandLabelQUIC(secret, nil, "quic key", 16)
-	iv = hkdfExpandLabelQUIC(secret, nil, "quic iv", 12)
-	hp = hkdfExpandLabelQUIC(secret, nil, "quic hp", 16)
+func quicKeyIVHP(secret []byte, v quicVersion) (key, iv, hp []byte) {
+	key = hkdfExpandLabelQUIC(secret, nil, v.keyLabel, 16)
+	iv = hkdfExpandLabelQUIC(secret, nil, v.ivLabel, 12)
+	hp = hkdfExpandLabelQUIC(secret, nil, v.hpLabel, 16)
 	return
 }
 
@@ -179,6 +205,14 @@ func quicCryptoFrame(data []byte) []byte {
 }
 
 func BuildCamoProbe(camoKey []byte, sni string) ([]byte, error) {
+	return buildCamoProbe(camoKey, sni, quicV1)
+}
+
+func BuildCamoProbeV2(camoKey []byte, sni string) ([]byte, error) {
+	return buildCamoProbe(camoKey, sni, quicV2)
+}
+
+func buildCamoProbe(camoKey []byte, sni string, v quicVersion) ([]byte, error) {
 	dcid := randomBytes(8)
 	scid := randomBytes(8)
 	if dcid == nil || scid == nil {
@@ -192,14 +226,14 @@ func BuildCamoProbe(camoKey []byte, sni string) ([]byte, error) {
 
 	payload := quicCryptoFrame(chBytes)
 
-	clientSecret, _ := quicInitialSecrets(dcid)
-	key, iv, hp := quicKeyIVHP(clientSecret)
+	clientSecret, _ := quicInitialSecrets(dcid, v)
+	key, iv, hp := quicKeyIVHP(clientSecret, v)
 
 	const pn = uint64(0)
 	pnLen := 1
 
-	header := []byte{0xc0 | byte(pnLen-1)}
-	header = append(header, 0x00, 0x00, 0x00, 0x01)
+	header := []byte{0xc0 | v.initialTypeBits<<4 | byte(pnLen-1)}
+	header = binary.BigEndian.AppendUint32(header, v.number)
 	header = append(header, byte(len(dcid)))
 	header = append(header, dcid...)
 	header = append(header, byte(len(scid)))
@@ -272,6 +306,7 @@ type quicInitialHeader struct {
 	dcid     []byte
 	pnOffset int
 	length   int
+	version  quicVersion
 }
 
 func parseQUICInitialHeader(packet []byte) (quicInitialHeader, error) {
@@ -279,10 +314,12 @@ func parseQUICInitialHeader(packet []byte) (quicInitialHeader, error) {
 	if len(packet) < 7 || packet[0]&0x80 == 0 || packet[0]&0x40 == 0 {
 		return h, errors.New("whispera: not a quic long header packet")
 	}
-	if binary.BigEndian.Uint32(packet[1:5]) != 1 {
+	v, ok := quicVersionByNumber(binary.BigEndian.Uint32(packet[1:5]))
+	if !ok {
 		return h, errors.New("whispera: unsupported quic version")
 	}
-	if (packet[0] >> 4 & 0x3) != 0x0 {
+	h.version = v
+	if (packet[0] >> 4 & 0x3) != v.initialTypeBits {
 		return h, errors.New("whispera: not a quic initial packet")
 	}
 
@@ -330,8 +367,8 @@ func parseQUICInitialHeader(packet []byte) (quicInitialHeader, error) {
 }
 
 func decryptQUICInitial(packet []byte, h quicInitialHeader) ([]byte, error) {
-	clientSecret, _ := quicInitialSecrets(h.dcid)
-	key, iv, hp := quicKeyIVHP(clientSecret)
+	clientSecret, _ := quicInitialSecrets(h.dcid, h.version)
+	key, iv, hp := quicKeyIVHP(clientSecret, h.version)
 
 	sampleOffset := h.pnOffset + 4
 	if sampleOffset+16 > len(packet) {
