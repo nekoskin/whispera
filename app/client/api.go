@@ -36,7 +36,6 @@ func startControlServer(ctx context.Context) {
 			stdlog.Printf("Control server error: %v", err)
 		}
 	}()
-	stdlog.Printf("Control server listening on %s", controlAddr)
 }
 
 func handleWake(w http.ResponseWriter, r *http.Request) {

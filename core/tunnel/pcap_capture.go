@@ -153,7 +153,13 @@ func StartPcap(cfg PcapConfig) error {
 		return err
 	}
 	sharedWire.start(c.follow)
-	stdlog.Printf("[PCAP] capturing on %s, filter %q, %s; every failed handshake gets a wire verdict for the policy net (forged_reset, hello_dropped, cut_off, retransmitted)", iface, c.filter, pcap.Version())
+	if ttl, force := phantomConfig(); force {
+		sharedWire.setPhantom(ttl, force)
+		stdlog.Printf("[PCAP] phantom decoys forced on all dials, ttl %d", ttl)
+	} else {
+		sharedWire.setPhantom(ttl, false)
+	}
+	stdlog.Printf("[PCAP] capturing on %s (%s)", iface, c.filter)
 	return nil
 }
 
@@ -171,13 +177,16 @@ func (c *captureSession) openLocked(device string) error {
 	}
 	c.handle, c.device, c.ips = h, device, deviceIPs(device)
 	sharedWire.linkTo(h.LinkType())
+	sharedWire.setInjector(func(b []byte) error { return h.WritePacketData(b) })
 	go c.read(h, c.logPackets)
 	return nil
 }
 
 func (c *captureSession) read(h *pcap.Handle, logPackets bool) {
 	defer h.Close()
-	for pkt := range gopacket.NewPacketSource(h, h.LinkType()).Packets() {
+	src := gopacket.NewPacketSource(h, h.LinkType())
+	src.DecodeOptions = gopacket.DecodeOptions{Lazy: true, NoCopy: true}
+	for pkt := range src.Packets() {
 		if logPackets {
 			logPacket(pkt)
 		}
@@ -192,9 +201,7 @@ func (c *captureSession) follow(local, remote *net.TCPAddr) {
 		if endpoints, added := addEndpoint(c.endpoints, remote.String()); added {
 			c.endpoints, c.filter = endpoints, endpointFilter(endpoints)
 			if err := c.handle.SetBPFFilter(c.filter); err != nil {
-				stdlog.Printf("[PCAP] could not widen the filter to %s: %v", remote, err)
-			} else {
-				stdlog.Printf("[PCAP] the client dials %s, filter now %q", remote, c.filter)
+				stdlog.Printf("[PCAP] filter update failed for %s: %v", remote, err)
 			}
 		}
 	}
@@ -215,7 +222,7 @@ func (c *captureSession) follow(local, remote *net.TCPAddr) {
 		stdlog.Printf("[PCAP] the route to the server moved to %s but capture could not follow: %v", device, err)
 		return
 	}
-	stdlog.Printf("[PCAP] the route to the server moved to %s (%s), capture followed", device, local.IP)
+	stdlog.Printf("[PCAP] switched capture to %s (%s)", device, local.IP)
 }
 
 var tlsHandshakeType = map[byte]string{1: "ClientHello", 2: "ServerHello", 11: "Certificate", 16: "ClientKeyExchange", 20: "Finished"}

@@ -21,7 +21,12 @@ func pinnedArm(chosen, presets int) (int, bool) {
 	arms := protocol.JointArmCount(presets)
 	switch v := os.Getenv("WHISPERA_ARM"); {
 	case v == pinnedArmRandom:
-		return rand.IntN(arms), true
+		for {
+			arm := rand.IntN(arms)
+			if preset, _ := protocol.JointArmParts(arm, presets); !fingerprint.PresetRetired(preset) {
+				return arm, true
+			}
+		}
 	case v != "":
 		if arm, err := strconv.Atoi(v); err == nil && arm >= 0 && arm < arms {
 			return arm, true

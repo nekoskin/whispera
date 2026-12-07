@@ -44,6 +44,9 @@ func netSetFields(choice dialChoice, arm, presets int, levers bool) string {
 	if levers && protocol.JointArmShaped(arm, presets) {
 		fields = append(fields, "shaped")
 	}
+	if levers && protocol.JointArmHolds(arm, presets) {
+		fields = append(fields, "hold")
+	}
 	if len(fields) == 0 {
 		return "-"
 	}
@@ -67,12 +70,12 @@ const (
 var controlProbeDialer = &net.Dialer{Timeout: controlProbeTimeout, Control: bindDefaultRoute}
 
 var causeText = map[DialCause]string{
-	CauseNetworkDown:       "no internet: the domestic control address does not answer either",
-	CauseForeignCut:        "only domestic internet works: the foreign control address does not answer",
-	CauseServerUnreachable: "the server does not answer while the rest of the internet does: its IP is blocked or the server is off",
-	CauseServerRefused:     "the server refuses connections: its service is not running",
-	CauseHandshakeBlocked:  "the handshake is blocked on the way",
-	CauseLiveBlocked:       "connections are cut while they carry data",
+	CauseNetworkDown:       "no internet connection",
+	CauseForeignCut:        "foreign traffic blocked (domestic internet works)",
+	CauseServerUnreachable: "server unreachable (IP blocked or offline)",
+	CauseServerRefused:     "server refused connection",
+	CauseHandshakeBlocked:  "TLS handshake blocked",
+	CauseLiveBlocked:       "active connection cut or frozen",
 }
 
 type FailureCause struct {
@@ -181,13 +184,13 @@ func (m *Manager) noteFailure(c FailureCause) {
 	}
 	if prev == nil || prev.Cause != c.Cause {
 		detail := ""
-		if c.Wire != "" {
-			detail += ", wire " + c.Wire
+		if c.Wire != "" && c.Wire != "none" {
+			detail += ", wire=" + c.Wire
 		}
 		if c.Pattern > 0 {
-			detail += fmt.Sprintf(", new block pattern #%d", c.Pattern)
+			detail += fmt.Sprintf(", pattern #%d", c.Pattern)
 		}
-		stdlog.Printf("[DIAL] failure cause: %s (%s%s)", causeText[c.Cause], c.Symptom, detail)
+		stdlog.Printf("[DIAL] problem: %s (%s%s)", causeText[c.Cause], c.Symptom, detail)
 	}
 }
 
@@ -196,11 +199,51 @@ func (m *Manager) clearFailure() { m.failure.Store(nil) }
 func (m *Manager) LastFailure() *FailureCause { return m.failure.Load() }
 
 var dialHist = struct {
-	mu      sync.Mutex
-	lastArm map[string]int
-	lastSym map[string]protocol.Symptom
-	rows    int
-}{lastArm: map[string]int{}, lastSym: map[string]protocol.Symptom{}}
+	mu         sync.Mutex
+	lastArm    map[string]int
+	lastSym    map[string]protocol.Symptom
+	lastSeq    map[string]uint64
+	settledSeq map[string]uint64
+	rows       int
+}{
+	lastArm:    map[string]int{},
+	lastSym:    map[string]protocol.Symptom{},
+	lastSeq:    map[string]uint64{},
+	settledSeq: map[string]uint64{},
+}
+
+func formatDialReason(arm int, last int, had bool, prev protocol.Symptom) string {
+	switch {
+	case !had:
+		return "first dial"
+	case arm != last:
+		return fmt.Sprintf("switch from arm %d (%s)", last, symptomTag(prev))
+	case prev != protocol.SymptomOK:
+		return "retry (" + symptomTag(prev) + ")"
+	default:
+		return "kept"
+	}
+}
+
+func pickDialReason(ctx string, arm int) (string, uint64) {
+	dialHist.mu.Lock()
+	defer dialHist.mu.Unlock()
+	last, had := dialHist.lastArm[ctx]
+	prev := dialHist.lastSym[ctx]
+	seq := dialHist.lastSeq[ctx] + 1
+	dialHist.lastArm[ctx] = arm
+	dialHist.lastSeq[ctx] = seq
+	return formatDialReason(arm, last, had, prev), seq
+}
+
+func noteDialSymptom(ctx string, seq uint64, symptom protocol.Symptom) {
+	dialHist.mu.Lock()
+	if seq >= dialHist.settledSeq[ctx] {
+		dialHist.settledSeq[ctx] = seq
+		dialHist.lastSym[ctx] = symptom
+	}
+	dialHist.mu.Unlock()
+}
 
 func changeReason(ctx string, arm int, symptom protocol.Symptom) string {
 	dialHist.mu.Lock()
@@ -209,16 +252,7 @@ func changeReason(ctx string, arm int, symptom protocol.Symptom) string {
 	prev := dialHist.lastSym[ctx]
 	dialHist.lastArm[ctx] = arm
 	dialHist.lastSym[ctx] = symptom
-	switch {
-	case !had:
-		return "first dial"
-	case arm != last:
-		return fmt.Sprintf("switch (prev arm %d saw %s)", last, symptomTag(prev))
-	case prev != protocol.SymptomOK:
-		return "retry (prev " + symptomTag(prev) + ")"
-	default:
-		return "kept (last dial alive)"
-	}
+	return formatDialReason(arm, last, had, prev)
 }
 
 func symptomTag(s protocol.Symptom) string {
@@ -226,19 +260,21 @@ func symptomTag(s protocol.Symptom) string {
 	case protocol.SymptomOK:
 		return "ok"
 	case protocol.SymptomTCPReset, protocol.SymptomHelloReset:
-		return "RST"
+		return "TCP reset"
 	case protocol.SymptomLiveReset:
-		return "RSTmid"
+		return "mid-stream reset"
 	case protocol.SymptomTCPSilent:
-		return "noSYNACK"
+		return "no TCP reply"
 	case protocol.SymptomHelloSilent:
-		return "noSrvHello"
+		return "no ServerHello"
 	case protocol.SymptomStall:
 		return "stall"
 	case protocol.SymptomStallVolume:
-		return "freeze"
+		return "16KB freeze"
+	case protocol.SymptomStallUnanswered:
+		return "no reply"
 	case protocol.SymptomHelloRejected:
-		return "alert"
+		return "TLS alert"
 	case protocol.SymptomLocal:
 		return "local"
 	default:
@@ -261,10 +297,13 @@ type dialRow struct {
 	check   float64
 	set     string
 	predict float64
+	reason  string
 }
 
 func dialOutcome(row dialRow) string {
 	switch {
+	case row.stage == dialStageConnect:
+		return "conn-dead"
 	case row.stage != dialStageHandshake:
 		return "live-dead"
 	case row.result == protocol.HandshakeOK:
@@ -274,17 +313,26 @@ func dialOutcome(row dialRow) string {
 	}
 }
 
+func dialRowReason(row dialRow) string {
+	if row.stage == dialStageLiveReset || row.stage == dialStageLiveEnd {
+		return "live: " + symptomTag(row.symptom)
+	}
+	if row.reason != "" {
+		return row.reason
+	}
+	return changeReason(row.ctx, row.arm, row.symptom)
+}
+
 func logDialRow(net string, row dialRow) {
-	reason := changeReason(row.ctx, row.arm, row.symptom)
+	reason := dialRowReason(row)
 	dialHist.mu.Lock()
 	header := dialHist.rows%25 == 0
 	dialHist.rows++
 	dialHist.mu.Unlock()
 	if header {
-		stdlog.Printf("[DIAL] legend  set: what the policy net chose for this dial | predicted: its survival estimate for that choice | trust: net / check head | outcome: what happened")
-		stdlog.Printf("[DIAL] %-9s %-3s %-32s %-9s %-9s %-9s %s", "net", "arm", "set", "predicted", "trust", "outcome", "reason")
+		stdlog.Printf("[DIAL] %-9s %-3s %-32s %-6s %-9s %-9s %s", "net", "arm", "profile", "chance", "trust", "result", "reason")
 	}
-	stdlog.Printf("[DIAL] %-9s %-3d %-32s %-9s %-9s %-9s %s", net, row.arm, row.set, fmt.Sprintf("%.2f", row.predict),
+	stdlog.Printf("[DIAL] %-9s %-3d %-32s %-6s %-9s %-9s %s", net, row.arm, row.set, fmt.Sprintf("%.0f%%", row.predict*100),
 		fmt.Sprintf("%.2f/%.2f", row.trust, row.check), dialOutcome(row), reason)
 }
 

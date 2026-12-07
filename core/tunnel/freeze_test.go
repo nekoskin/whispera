@@ -22,6 +22,12 @@ func startHellos(t *testing.T, g *helloGate, key string, n int) []*helloMark {
 	return marks
 }
 
+func newChainGate() *helloGate {
+	g := newHelloGate()
+	g.minGap = 0
+	return g
+}
+
 func held(g *helloGate, key string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -30,19 +36,19 @@ func held(g *helloGate, key string) bool {
 }
 
 func TestHelloChainIsCappedOnlyAfterAConfirmedFreeze(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 
 	marks := startHellos(t, g, "net", 5)
 	for _, i := range []int{0, 2, 3} {
-		g.settle("net", marks[i], protocol.HandshakeOK, false)
+		g.settle("net", marks[i], protocol.HandshakeOK, false, helloFingerprint{})
 	}
-	g.settle("net", marks[1], protocol.HandshakeIncomplete, false)
+	g.settle("net", marks[1], protocol.HandshakeIncomplete, false, helloFingerprint{})
 	if g.net("net").limit != 0 {
 		t.Fatal("a single silent hello is not yet a freeze")
 	}
-	g.settle("net", marks[4], protocol.HandshakeIncomplete, false)
+	g.settle("net", marks[4], protocol.HandshakeIncomplete, false, helloFingerprint{})
 	if got := g.net("net").limit; got != 3 {
 		t.Fatalf("the censor let 3 hellos of the chain through, whatever order they arrived in, chains should be kept to 3, got %d", got)
 	}
@@ -68,11 +74,11 @@ func TestHelloChainIsCappedOnlyAfterAConfirmedFreeze(t *testing.T) {
 }
 
 func TestFailingNetworkSendsNoHelloInsideTheChainGap(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	m := startHellos(t, g, "net", 1)[0]
-	g.settle("net", m, protocol.HandshakeResetFast, false)
+	g.settle("net", m, protocol.HandshakeResetFast, false, helloFingerprint{})
 	if !held(g, "net") {
 		t.Fatal("a hello went out right behind a failed one, chaining hellos into the censor's count")
 	}
@@ -83,12 +89,12 @@ func TestFailingNetworkSendsNoHelloInsideTheChainGap(t *testing.T) {
 }
 
 func TestLostHelloFollowedByASuccessDoesNotCapChains(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	chain := func(results ...protocol.HandshakeResult) {
 		for i, m := range startHellos(t, g, "net", len(results)) {
-			g.settle("net", m, results[i], false)
+			g.settle("net", m, results[i], false, helloFingerprint{})
 		}
 		now = now.Add(helloChainGap + helloChainSlack)
 	}
@@ -100,8 +106,10 @@ func TestLostHelloFollowedByASuccessDoesNotCapChains(t *testing.T) {
 	}
 }
 
-func TestDeadNetworkDialsOneAtATimeUntilOneWorks(t *testing.T) {
-	g := newHelloGate()
+func TestDeadNetworkProbesOneAtATimeWithGrowingGapsUntilOneWorks(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
 	noneAlive := func() bool { return false }
 	admitted := func() (func(), bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -110,23 +118,41 @@ func TestDeadNetworkDialsOneAtATimeUntilOneWorks(t *testing.T) {
 		return release, err == nil
 	}
 
-	if _, ok := admitted(); !ok {
-		t.Fatal("a dial was held before any handshake failed")
-	}
-	m := startHellos(t, g, "net", 1)[0]
-	g.settle("net", m, protocol.HandshakeIncomplete, false)
-
 	release, ok := admitted()
 	if !ok {
-		t.Fatal("no dial at all was let through on a dead network")
-	}
-	if _, ok := admitted(); ok {
-		t.Fatal("two handshakes ran at once on a network with no live arm")
+		t.Fatal("a dial was held before any handshake failed")
 	}
 	release()
+	g.settle("net", startHellos(t, g, "net", 1)[0], protocol.HandshakeIncomplete, false, helloFingerprint{})
 
-	m = startHellos(t, g, "net", 1)[0]
-	g.settle("net", m, protocol.HandshakeOK, false)
+	for gap := deadProbeGapFirst; gap <= 2*deadProbeGapFirst; gap *= 2 {
+		now = now.Add(gap / 2)
+		if _, ok := admitted(); ok {
+			t.Fatalf("a probe went out %s after the last dropped hello, want %s", gap/2, gap)
+		}
+		now = now.Add(gap - gap/2)
+		release, ok := admitted()
+		if !ok {
+			t.Fatalf("no probe went out %s after the last dropped hello", gap)
+		}
+		if _, ok := admitted(); ok {
+			t.Fatal("two handshakes ran at once while every hello was dropped")
+		}
+		g.settle("net", startHellos(t, g, "net", 1)[0], protocol.HandshakeIncomplete, false, helloFingerprint{})
+		release()
+	}
+
+	now = now.Add(4 * deadProbeGapFirst)
+	if _, ok := admitted(); ok {
+		t.Fatalf("a probe went out while %d hellos had gone out within %s, adding to the censor's count", helloChainSafe, helloBurstWindow)
+	}
+	now = now.Add(deadProbeGapMax)
+	release, ok = admitted()
+	if !ok {
+		t.Fatalf("no probe went out %s after the last dropped hello", deadProbeGapMax)
+	}
+	g.settle("net", startHellos(t, g, "net", 1)[0], protocol.HandshakeOK, false, helloFingerprint{})
+	release()
 	first, ok := admitted()
 	if !ok {
 		t.Fatal("a working handshake did not lift the one-at-a-time rule")
@@ -138,7 +164,7 @@ func TestDeadNetworkDialsOneAtATimeUntilOneWorks(t *testing.T) {
 }
 
 func TestHelloChainPositionCountsTheRunAndResetsAfterABreak(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	for want := 1; want <= 3; want++ {
@@ -156,7 +182,7 @@ func TestHelloChainPositionCountsTheRunAndResetsAfterABreak(t *testing.T) {
 }
 
 func TestGuardedChainStopsAtTheSafeCountAndOverflowsOrHolds(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	overflow := withChainGuard(context.Background(), chainOverflow)
@@ -168,7 +194,7 @@ func TestGuardedChainStopsAtTheSafeCountAndOverflowsOrHolds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("hello %d of a chain was refused below the safe count: %v", i, err)
 		}
-		g.settle("net", m, protocol.HandshakeOK, false)
+		g.settle("net", m, protocol.HandshakeOK, false, helloFingerprint{})
 	}
 	if _, err := g.start(overflow, "net"); !errors.Is(err, errHelloNoRoom) {
 		t.Fatalf("a flow that may overflow got hello %d of a quick chain instead of being sent to stream-mux: %v", helloChainSafe+1, err)
@@ -182,13 +208,20 @@ func TestGuardedChainStopsAtTheSafeCountAndOverflowsOrHolds(t *testing.T) {
 		t.Fatal("an unguarded hello was capped before the network showed any freeze")
 	}
 	now = now.Add(helloChainGap + helloChainSlack)
+	if _, err := g.start(overflow, "net"); !errors.Is(err, errHelloNoRoom) {
+		t.Fatalf("a flow that may overflow got a hello after %d had gone out within %s instead of being sent to stream-mux: %v", helloChainSafe, helloBurstWindow, err)
+	}
+	if _, err := g.start(withChainGuard(context.Background(), chainHold), "net"); err != nil {
+		t.Fatalf("a stream-mux transport hello was held after the chain broke: %v", err)
+	}
+	now = now.Add(helloBurstWindow)
 	if _, err := g.start(overflow, "net"); err != nil {
-		t.Fatalf("a flow overflowed after the chain broke: %v", err)
+		t.Fatalf("a flow overflowed after the burst window passed: %v", err)
 	}
 }
 
 func TestGuardedHelloWaitsForThePreviousOneToSettle(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	first, err := g.start(withChainGuard(context.Background(), chainOverflow), "net")
@@ -208,7 +241,7 @@ func TestGuardedHelloWaitsForThePreviousOneToSettle(t *testing.T) {
 		t.Fatalf("a held hello went out before the previous one settled: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	g.settle("net", first, protocol.HandshakeOK, false)
+	g.settle("net", first, protocol.HandshakeOK, false, helloFingerprint{})
 	select {
 	case err := <-got:
 		if err != nil {
@@ -220,20 +253,20 @@ func TestGuardedHelloWaitsForThePreviousOneToSettle(t *testing.T) {
 }
 
 func TestLearnedChainLimitRelaxesAfterCleanChains(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
 	learn := func() {
 		marks := startHellos(t, g, "net", 3)
-		g.settle("net", marks[0], protocol.HandshakeOK, false)
-		g.settle("net", marks[1], protocol.HandshakeIncomplete, false)
-		g.settle("net", marks[2], protocol.HandshakeIncomplete, false)
+		g.settle("net", marks[0], protocol.HandshakeOK, false, helloFingerprint{})
+		g.settle("net", marks[1], protocol.HandshakeIncomplete, false, helloFingerprint{})
+		g.settle("net", marks[2], protocol.HandshakeIncomplete, false, helloFingerprint{})
 		now = now.Add(helloChainGap + helloChainSlack)
 	}
 	cleanChains := func(length, count int) {
 		for range count {
 			for _, m := range startHellos(t, g, "net", length) {
-				g.settle("net", m, protocol.HandshakeOK, false)
+				g.settle("net", m, protocol.HandshakeOK, false, helloFingerprint{})
 			}
 			now = now.Add(helloChainGap + helloChainSlack)
 		}
@@ -265,7 +298,7 @@ func TestLearnedChainLimitRelaxesAfterCleanChains(t *testing.T) {
 }
 
 func TestArmSpecificSilenceInAMixedChainDoesNotCapChains(t *testing.T) {
-	g := newHelloGate()
+	g := newChainGate()
 	marks := startHellos(t, g, "net", 6)
 	results := []protocol.HandshakeResult{
 		protocol.HandshakeOK, protocol.HandshakeIncomplete, protocol.HandshakeOK,
@@ -273,21 +306,165 @@ func TestArmSpecificSilenceInAMixedChainDoesNotCapChains(t *testing.T) {
 	}
 	order := []int{0, 2, 4, 1, 3, 5}
 	for _, i := range order[:3] {
-		g.settle("net", marks[i], results[i], false)
+		g.settle("net", marks[i], results[i], false, helloFingerprint{})
 	}
-	g.settle("net", marks[1], results[1], false)
-	g.settle("net", marks[3], protocol.HandshakeIncomplete, false)
+	g.settle("net", marks[1], results[1], false, helloFingerprint{})
+	g.settle("net", marks[3], protocol.HandshakeIncomplete, false, helloFingerprint{})
 	if got := g.net("net").limit; got != 3 {
 		t.Fatalf("hellos started after the first silent one all went silent too, chains should be capped at the 3 that passed, got %d", got)
 	}
 
-	g = newHelloGate()
+	g = newChainGate()
 	marks = startHellos(t, g, "net", 4)
-	g.settle("net", marks[0], protocol.HandshakeOK, false)
-	g.settle("net", marks[1], protocol.HandshakeIncomplete, false)
-	g.settle("net", marks[2], protocol.HandshakeOK, false)
-	g.settle("net", marks[3], protocol.HandshakeIncomplete, false)
+	g.settle("net", marks[0], protocol.HandshakeOK, false, helloFingerprint{})
+	g.settle("net", marks[1], protocol.HandshakeIncomplete, false, helloFingerprint{})
+	g.settle("net", marks[2], protocol.HandshakeOK, false, helloFingerprint{})
+	g.settle("net", marks[3], protocol.HandshakeIncomplete, false, helloFingerprint{})
 	if got := g.net("net").limit; got != 0 {
 		t.Fatalf("a hello started after the silent one still passed, so the silence belongs to an arm, yet chains were capped to %d", got)
 	}
+}
+
+func TestHellosToOneServerLeaveAtLeastTheMinimumGapApart(t *testing.T) {
+	g := newHelloGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	g.settle("net", startHellos(t, g, "net", 1)[0], protocol.HandshakeOK, false, helloFingerprint{})
+	if !held(g, "net") {
+		t.Fatal("two hellos to one server left within the censor's burst window")
+	}
+	ctx, cancel := context.WithTimeout(withChainGuard(context.Background(), chainOverflow), 50*time.Millisecond)
+	defer cancel()
+	if _, err := g.start(ctx, "net"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a flow that may overflow went to stream-mux instead of waiting out the %s gap: %v", helloMinGap, err)
+	}
+	now = now.Add(helloMinGap)
+	if held(g, "net") {
+		t.Fatal("a hello was held after the minimum gap had passed")
+	}
+}
+
+func TestDroppedHelloHoldsItsFingerprintUntilOneGetsThrough(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	dropped := helloFingerprint{preset: 2, dropPQ: true}
+	rotated := helloFingerprint{preset: 0}
+	hello := func(result protocol.HandshakeResult, sent helloFingerprint) {
+		g.settle("net", startHellos(t, g, "net", 1)[0], result, false, sent)
+		now = now.Add(helloChainGap + helloChainSlack)
+	}
+	hello(protocol.HandshakeOK, rotated)
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatal("a fingerprint was held before any hello was dropped")
+	}
+	now = now.Add(helloBurstWindow)
+	hello(protocol.HandshakeIncomplete, dropped)
+	if got, held := g.heldFingerprint("net"); !held || got != dropped {
+		t.Fatalf("a hello dropped after a quiet pause should hold its fingerprint, post-quantum setting included: got %+v held=%v", got, held)
+	}
+	now = now.Add(escalatedFreezeSpan / 2)
+	hello(protocol.HandshakeIncomplete, rotated)
+	if got, held := g.heldFingerprint("net"); !held || got != dropped {
+		t.Fatalf("the hold ended or moved while every hello was still dropped: got %+v held=%v", got, held)
+	}
+	hello(protocol.HandshakeOK, dropped)
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatal("the fingerprint stayed held after a hello got through")
+	}
+	hello(protocol.HandshakeIncomplete, rotated)
+	now = now.Add(escalatedFreezeSpan)
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatalf("the fingerprint stayed held past the %s escalated freeze", escalatedFreezeSpan)
+	}
+}
+
+func TestSingleRetryDoesNotClearSuspectAfterRelaxedCap(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	chain := func(results ...protocol.HandshakeResult) {
+		for i, m := range startHellos(t, g, "net", len(results)) {
+			g.settle("net", m, results[i], false, helloFingerprint{})
+		}
+		now = now.Add(helloChainGap + helloChainSlack)
+	}
+
+	chain(protocol.HandshakeOK, protocol.HandshakeIncomplete, protocol.HandshakeIncomplete)
+	if got := g.net("net").limit; got != 1 {
+		t.Fatalf("got limit %d, want 1", got)
+	}
+	for range helloLimitRelaxChains {
+		chain(protocol.HandshakeOK)
+	}
+	if got := g.net("net").limit; got != 2 {
+		t.Fatalf("got relaxed limit %d, want 2", got)
+	}
+
+	chain(protocol.HandshakeOK, protocol.HandshakeIncomplete)
+	chain(protocol.HandshakeOK)
+	chain(protocol.HandshakeOK, protocol.HandshakeIncomplete)
+	if got := g.net("net").limit; got != 1 {
+		t.Fatalf("got limit %d after repeated 2-hello drops with single retries, want 1", got)
+	}
+}
+
+func TestReleaseHoldUnlocksExhaustedFingerprint(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	m := startHellos(t, g, "net", 1)[0]
+	g.settle("net", m, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 4})
+	if _, held := g.heldFingerprint("net"); !held {
+		t.Fatal("expected fingerprint to be held after silent drop")
+	}
+	g.releaseHold("net")
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatal("releaseHold did not unlock held fingerprint")
+	}
+	if g.net("net").dropped != 0 {
+		t.Fatalf("releaseHold left dropped=%d, want 0", g.net("net").dropped)
+	}
+}
+
+func TestStaleConcurrentDialDoesNotRelockAfterReleaseHold(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	marks := startHellos(t, g, "net", 2)
+	dead := helloFingerprint{preset: 4, dropPQ: true}
+	g.settle("net", marks[0], protocol.HandshakeIncomplete, false, dead)
+	g.releaseHold("net")
+	g.settle("net", marks[1], protocol.HandshakeIncomplete, false, dead)
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatal("stale dial started before releaseHold re-locked the held fingerprint")
+	}
+	if g.net("net").dropped != 0 {
+		t.Fatalf("stale dial incremented dropped to %d", g.net("net").dropped)
+	}
+	now = now.Add(helloChainGap + helloChainSlack)
+	next := startHellos(t, g, "net", 1)[0]
+	g.settle("net", next, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 0})
+	if got, held := g.heldFingerprint("net"); !held || got.preset != 0 {
+		t.Fatalf("new dial after releaseHold should hold its own fingerprint, got %+v held=%v", got, held)
+	}
+}
+
+func TestSingleBurstDropAfterWorkingHellosProbesAfterChainGapNotFullMinute(t *testing.T) {
+	g := newChainGate()
+	now := time.Now()
+	g.now = func() time.Time { return now }
+	marks := startHellos(t, g, "net", 3)
+	g.settle("net", marks[0], protocol.HandshakeOK, false, helloFingerprint{preset: 0})
+	g.settle("net", marks[1], protocol.HandshakeOK, false, helloFingerprint{preset: 0})
+	g.settle("net", marks[2], protocol.HandshakeIncomplete, false, helloFingerprint{preset: 0})
+
+	now = now.Add(deadProbeGapFirst)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	release, err := g.admit(ctx, "net", func() bool { return false })
+	if err != nil {
+		t.Fatalf("single burst drop after working hellos stalled past %s: %v", deadProbeGapFirst, err)
+	}
+	release()
 }

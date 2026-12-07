@@ -3,10 +3,13 @@ package tunnel
 import (
 	"fmt"
 	"math"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func clampServerMSS(string, syscall.RawConn, int) error { return nil }
 
 func captureHint(err error) error {
 	if windows.GetCurrentProcessToken().IsElevated() {

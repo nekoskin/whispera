@@ -9,8 +9,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,7 +30,7 @@ import (
 
 var log = logger.Module("client")
 
-var Version = "neuro_0.0.7"
+var Version = "app/v0.9.13"
 
 type clientRuntimeParams struct {
 	serverAddress    string
@@ -59,6 +61,8 @@ var (
 	tlsFragCap       = flag.Int("tls-fragment-cap", 0, "Hard ceiling on ClientHello records whatever the dial policy picks (0 = no ceiling, the policy's record budget goes out as chosen)")
 	tlsFragDelay     = flag.String("tls-fragment-delay", "", "Pause between hello fragments, milliseconds, as min-max (default 1-4). \"0\" splits without waiting: keeps the record split, drops up to 28ms per new connection")
 	helloFrag        = flag.Bool("hello-frag", true, "Split the ClientHello across TLS records. Off sends it in one packet, the way a browser does; an inspector that counts packets before the server replies cannot tell us apart there")
+	helloTCPSplit    = flag.Bool("hello-tcp-split", os.Getenv("WHISPERA_TCP_SPLIT") == "1", "Split the single ClientHello TLS record across TCP segments without adding extra TLS record headers")
+	autoEvolve       = flag.Bool("auto-evolve", os.Getenv("WHISPERA_AUTO_EVOLVE") != "0", "Automatically evolve ClientHello bypass shapes when standard handshake arms are blocked")
 	logFilePath      = flag.String("log-file", "", "Write logs to file (default: in-memory only, no disk storage)")
 	forceSNIFlag     = flag.String("sni", "", "Force custom SNI in TLS ClientHello for all connections (e.g. www.google.com). Overrides asn-bypass SNI")
 	subURL           = flag.String("sub-url", "", "Subscription URL for automatic key refresh (checked every 24h)")
@@ -76,6 +80,12 @@ var (
 	policyTrainer    = flag.String("policy-trainer", os.Getenv("WHISPERA_POLICY_TRAINER"), "PyTorch script that fine-tunes the policy net on this machine as dials come in (neural/mutate.py); empty keeps the shipped weights")
 	policyPython     = flag.String("policy-python", envOr("WHISPERA_POLICY_PYTHON", "python"), "Python with PyTorch installed that runs -policy-trainer")
 	patternDumps     = flag.String("pattern-dumps", os.Getenv("WHISPERA_PATTERN_DUMPS"), "Directory where the first dial of every block pattern the policy net never trained on is saved as a classic pcap (empty = dumps beside the client state)")
+	udpHold          = flag.Duration("udp-hold", envDuration("WHISPERA_UDP_HOLD", 80*time.Millisecond), "Longest a UDP datagram waits to leave together with the next ones, drawn at random per batch, so a call's steady rhythm does not show on the wire (0 = off). Adds up to this much one-way delay")
+	udpHoldAlways    = flag.Bool("udp-hold-always", os.Getenv("WHISPERA_UDP_HOLD_ALWAYS") == "1", "Hold every UDP flow; off holds only flows to a target whose earlier flow was frozen")
+	prewarmConns     = flag.Int("prewarm-conns", envInt("WHISPERA_PREWARM_CONNS", tunnel.DefaultPrewarmConns), "How many ready connections prewarm mode keeps open on a network that freezes connections after about 16 KB, opened one at a time (0 = never prewarm; at most -idle-conns)")
+	cpuProfile       = flag.String("cpu-profile", os.Getenv("WHISPERA_CPU_PROFILE"), "Write a CPU profile of the first ten minutes here, as input for a profile-guided build (empty = off)")
+	idleConns        = flag.Int("idle-conns", envInt("WHISPERA_IDLE_CONNS", tunnel.DefaultIdleConns), "How many finished connections stay open for the next flows to reuse (0 = close each one after its flow)")
+	udpHoldFrozen    = flag.Bool("udp-hold-after-freeze", os.Getenv("WHISPERA_UDP_HOLD_AFTER_FREEZE") != "0", "Hold new UDP flows to a target whose earlier flow was frozen; off leaves that choice to the policy net alone")
 )
 
 func envOr(name, fallback string) string {
@@ -85,10 +95,32 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
+func envInt(name string, fallback int) int {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil {
+		return n
+	}
+	return fallback
+}
+
+func envDuration(name string, fallback time.Duration) time.Duration {
+	if d, err := time.ParseDuration(os.Getenv(name)); err == nil {
+		return d
+	}
+	return fallback
+}
+
 const (
 	onlinePolicyFile = "policy-online.json"
+	genePoolFile     = "genes.json"
 	dialTraceFile    = "dials.csv"
 	patternDumpsDir  = "dumps"
+
+	cpuProfileSpan = 10 * time.Minute
+
+	gcPercentEnv       = "GOGC"
+	memoryLimitEnv     = "GOMEMLIMIT"
+	defaultGCPercent   = 100
+	defaultMemoryLimit = 96 << 20
 )
 
 func loadOnlinePolicy(ctx context.Context) (*protocol.HandshakeStrategy, func()) {
@@ -97,10 +129,14 @@ func loadOnlinePolicy(ctx context.Context) (*protocol.HandshakeStrategy, func())
 	if policyPath == "" {
 		return strategy, func() {}
 	}
+	genePath := filepath.Join(filepath.Dir(policyPath), genePoolFile)
 
 	save := func() {
 		if err := protocol.SaveOnlinePolicy(policyPath); err != nil {
 			stdlog.Printf("online policy save: %v", err)
+		}
+		if err := protocol.SaveGenePool(genePath); err != nil {
+			stdlog.Printf("gene pool save: %v", err)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(policyPath), 0o700); err != nil {
@@ -108,6 +144,9 @@ func loadOnlinePolicy(ctx context.Context) (*protocol.HandshakeStrategy, func())
 	}
 	if err := protocol.LoadOnlinePolicy(policyPath); err != nil && !os.IsNotExist(err) {
 		stdlog.Printf("online policy load: %v", err)
+	}
+	if err := protocol.LoadGenePool(genePath); err != nil && !os.IsNotExist(err) {
+		stdlog.Printf("gene pool load: %v", err)
 	}
 	protocol.SetPolicyTrainer(*policyPython, *policyTrainer)
 
@@ -134,17 +173,28 @@ type clientRuntime struct {
 }
 
 func (r *clientRuntime) tunnelCfg(transport, addr string, tc map[string]interface{}) *tunnel.Config {
-	return &tunnel.Config{
-		HandshakeStrategy: r.handshake,
-		ServerAddr:        addr,
-		Transport:         transport,
-		PSK:               r.params.tunnelPSK,
-		KeepaliveInterval: 30 * time.Second,
-		EnableASNBypass:   r.params.asnBypassEnabled,
-		WhisperaOptions:   whisperaOptions(r.cfg, r.params.whisperaSecret),
-		TransportConfig:   tc,
-		ForceSNI:          getGlobalSNI(),
+	c := &tunnel.Config{
+		HandshakeStrategy:   r.handshake,
+		ServerAddr:          addr,
+		Transport:           transport,
+		PSK:                 r.params.tunnelPSK,
+		KeepaliveInterval:   30 * time.Second,
+		EnableASNBypass:     r.params.asnBypassEnabled,
+		WhisperaOptions:     whisperaOptions(r.cfg, r.params.whisperaSecret),
+		TransportConfig:     tc,
+		ForceSNI:            getGlobalSNI(),
+		TLSFragmentSize:     *tlsFragSize,
+		TLSFragmentCount:    *tlsFragCount,
+		TLSFragmentCap:      *tlsFragCap,
+		TLSFragmentDisabled: !*helloFrag,
+		TLSTCPSplit:         *helloTCPSplit,
+		AutoEvolveDisabled:  !*autoEvolve,
+		PrewarmConns:        *prewarmConns,
+		IdleConns:           *idleConns,
+		ConnsSet:            true,
 	}
+	c.TLSFragmentDelayMinMs, c.TLSFragmentDelayMaxMs, c.TLSFragmentDelaySet = parseFragmentDelay(*tlsFragDelay)
+	return c
 }
 
 func (r *clientRuntime) newTunnel(transport string) *tunnel.Manager {
@@ -184,11 +234,6 @@ func (r *clientRuntime) entryCfg(e *TransportEntry) *tunnel.Config {
 	c.CustomSNI = customSNI
 	c.NoSNI = noSNI
 	c.RateLimitKB = rateLimitKB
-	c.TLSFragmentSize = *tlsFragSize
-	c.TLSFragmentDelayMinMs, c.TLSFragmentDelayMaxMs, c.TLSFragmentDelaySet = parseFragmentDelay(*tlsFragDelay)
-	c.TLSFragmentCount = *tlsFragCount
-	c.TLSFragmentCap = *tlsFragCap
-	c.TLSFragmentDisabled = !*helloFrag
 	return c
 }
 
@@ -302,26 +347,21 @@ func (r *clientRuntime) connectPrimary(primary *TransportEntry, ks *killswitch.K
 	}
 
 	if err := mgr.Connect(r.ctx); err != nil {
-		stdlog.Printf("WARNING: Failed to connect to proxy server: %v", err)
+		stdlog.Printf("Connect failed: %v", err)
 		setStatus(connStatusFailed, err)
 		if !pool.AnyConnected() {
-			stdlog.Printf("Tunnel down — fail-closed: non-bypass traffic refused until reconnect (no unencrypted fallback); retry on next stream")
+			stdlog.Printf("Tunnel offline (fail-closed, will retry on next request)")
 		}
 		return
 	}
 
 	setStatus(connStatusConnected, nil)
-	stdlog.Printf("Connected to proxy server via %s", r.params.transports[0])
+	stdlog.Printf("Connected to %s (%s)", r.params.serverAddress, r.params.transports[0])
 
 	if !*noInternalTun {
-		if host, _, err := net.SplitHostPort(r.params.serverAddress); err == nil {
-			stdlog.Printf("proxy server IP for routing: %s", host)
-		}
 		return
 	}
 
-	stdlog.Printf("External TUN mode: external router will handle TUN/routing")
-	stdlog.Printf("SOCKS5 proxy ready at %s", *socksAddr)
 	armKillSwitch(ks, r.params.serverAddress)
 }
 
@@ -349,6 +389,34 @@ func stopPool(socksMod *socks5.Module) {
 	socksMod.Stop()
 }
 
+func startCPUProfile(path string) func() {
+	if path == "" {
+		return func() {}
+	}
+	f, err := os.Create(path)
+	if err == nil {
+		err = pprof.StartCPUProfile(f)
+	}
+	if err != nil {
+		stdlog.Printf("CPU profile %s: %v", path, err)
+		if f != nil {
+			f.Close()
+		}
+		return func() {}
+	}
+	stdlog.Printf("CPU profile of the next %s goes to %s", cpuProfileSpan, path)
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			pprof.StopCPUProfile()
+			f.Close()
+			stdlog.Printf("CPU profile written to %s", path)
+		})
+	}
+	time.AfterFunc(cpuProfileSpan, stop)
+	return stop
+}
+
 func waitForShutdown(ctx context.Context) {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -359,8 +427,12 @@ func waitForShutdown(ctx context.Context) {
 }
 
 func RunMain() {
-	debug.SetGCPercent(100)
-	debug.SetMemoryLimit(96 << 20)
+	if os.Getenv(gcPercentEnv) == "" {
+		debug.SetGCPercent(defaultGCPercent)
+	}
+	if os.Getenv(memoryLimitEnv) == "" {
+		debug.SetMemoryLimit(defaultMemoryLimit)
+	}
 	if !mobileMode {
 		flag.Parse()
 	}
@@ -369,6 +441,7 @@ func RunMain() {
 	}
 
 	setupLogging()
+	defer startCPUProfile(*cpuProfile)()
 	cfg := loadClientConfig()
 
 	lc := newLifecycle()
@@ -389,9 +462,6 @@ func RunMain() {
 		ctx:       ctx,
 		handshake: strategy,
 		params:    resolveRuntimeParams(cfg),
-	}
-	if r.params.asnBypassEnabled {
-		stdlog.Printf("ASN bypass enabled: ClientHello fragmentation")
 	}
 	tunnel.SetControlEndpoints(*bypassDNS, defaultDNSUpstream)
 	if tunnel.CaptureBuilt() {
@@ -445,13 +515,11 @@ func RunMain() {
 		fatalf("Failed to start: %v", err)
 	}
 
-	stdlog.Printf("Connecting to VPN server: %s via %s", r.params.serverAddress, r.params.transports[0])
 	r.connectPrimary(primary, newKillSwitch())
 
 	dnsMod.SetDialContext(tunnels.DialStream)
-	stdlog.Printf("DNS now routed through tunnel")
 	startGeoIPRefresh(ctx, stm, dnsMod, tunnels.DialStream)
-	stdlog.Printf("SOCKS5 proxy listening on %s", *socksAddr)
+	stdlog.Printf("Ready: SOCKS5 %s, control %s, DNS via tunnel", *socksAddr, controlAddr)
 
 	waitForShutdown(ctx)
 }

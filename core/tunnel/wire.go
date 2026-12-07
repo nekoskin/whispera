@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,32 +71,37 @@ type dialChoice struct {
 	netFingerprint bool
 	netRecords     bool
 	netDropPQ      bool
+	netPhantom     bool
 }
 
 type wireFlow struct {
 	segments    []wireSegment
 	choice      dialChoice
 	helloLogged bool
+	phantomSent bool
 	settledAt   time.Time
 }
 
 type wireWatch struct {
-	mu        sync.Mutex
-	capturing bool
-	follow    func(local, remote *net.TCPAddr)
-	flows     map[string]*wireFlow
-	order     []string
-	settling  int
-	latest    time.Time
-	advanced  chan struct{}
-	waiting   int
-	serverTTL map[string]uint8
-	opening   map[string][]wireSegment
-	openOrder []string
-	live      map[string]*liveTail
-	liveOrder []string
-	link      layers.LinkType
-	hops      map[string]wireHop
+	mu           sync.Mutex
+	capturing    bool
+	follow       func(local, remote *net.TCPAddr)
+	flows        map[string]*wireFlow
+	order        []string
+	settling     int
+	latest       time.Time
+	advanced     chan struct{}
+	waiting      int
+	serverTTL    map[string]uint8
+	opening      map[string][]wireSegment
+	openOrder    []string
+	live         map[string]*liveTail
+	liveOrder    []string
+	link         layers.LinkType
+	hops         map[string]wireHop
+	inject       func([]byte) error
+	phantomTTL   uint8
+	phantomForce bool
 }
 
 type wireHop struct {
@@ -117,6 +123,47 @@ func packetTTL(pkt gopacket.Packet) uint8 {
 		return ip.HopLimit
 	}
 	return 0
+}
+
+const phantomDefaultTTL = 4
+
+func phantomConfig() (ttl uint8, force bool) {
+	v := strings.TrimSpace(os.Getenv("WHISPERA_PHANTOM_TTL"))
+	if v == "" {
+		return phantomDefaultTTL, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 || n > 255 {
+		return phantomDefaultTTL, false
+	}
+	return uint8(n), true
+}
+
+func phantomDecoy(srcIP, dstIP net.IP, tcp *layers.TCP, ttl uint8) ([]byte, bool) {
+	src, dst := srcIP.To4(), dstIP.To4()
+	payload := len(tcp.Payload)
+	if src == nil || dst == nil || payload == 0 {
+		return nil, false
+	}
+	ip := &layers.IPv4{Version: 4, TTL: ttl, Protocol: layers.IPProtocolTCP, SrcIP: src, DstIP: dst}
+	decoy := &layers.TCP{
+		SrcPort: tcp.SrcPort,
+		DstPort: tcp.DstPort,
+		Seq:     tcp.Seq,
+		Ack:     tcp.Ack,
+		ACK:     true,
+		PSH:     true,
+		Window:  tcp.Window,
+	}
+	if err := decoy.SetNetworkLayerForChecksum(ip); err != nil {
+		return nil, false
+	}
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+	if err := gopacket.SerializeLayers(buf, opts, ip, decoy, gopacket.Payload(make([]byte, payload))); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
 }
 
 func wireFlowKey(local, remote string) string { return local + ">" + remote }
@@ -199,6 +246,9 @@ func (w *wireWatch) see(pkt gopacket.Packet) {
 		flow, found = w.flows[wireFlowKey(dst, src)]
 		inbound = found
 	}
+	if found && !inbound && w.phantomTTL > 0 && packetTTL(pkt) == w.phantomTTL {
+		return
+	}
 	if found && !inbound || !found && tcp.SYN && !tcp.ACK {
 		w.noteHopLocked(pkt, at)
 	}
@@ -219,6 +269,10 @@ func (w *wireWatch) see(pkt gopacket.Packet) {
 				flow.helloLogged = true
 				logHello(src, dst, hello, records, flow.choice)
 			}
+		}
+		if !inbound && !flow.phantomSent && len(tcp.Payload) > 0 && (flow.choice.netPhantom || w.phantomForce) {
+			flow.phantomSent = true
+			w.injectPhantomLocked(pkt, tcp)
 		}
 	}
 	w.forgetSettledLocked()
@@ -645,9 +699,13 @@ type liveTail struct {
 	rec    packetRecorder
 	ring   []protocol.WirePacket
 	frames []wireSegment
+	lastIn time.Time
 }
 
 func (t *liveTail) push(s wireSegment) {
+	if s.inbound && s.at.After(t.lastIn) {
+		t.lastIn = s.at
+	}
 	t.frames = append(t.frames, headerFrame(s))
 	if over := len(t.frames) - protocol.WirePacketsMax; over > 0 {
 		t.frames = append(t.frames[:0:0], t.frames[over:]...)
@@ -697,10 +755,60 @@ func (w *wireWatch) tail(local, remote net.Addr) ([]protocol.WirePacket, []wireS
 	return t.ring, t.frames
 }
 
+func (w *wireWatch) answeredBy(local, remote net.Addr, sent, deadline time.Time) (answered, known bool) {
+	if local == nil || remote == nil {
+		return false, false
+	}
+	key := wireFlowKey(local.String(), remote.String())
+	w.await(func() bool {
+		t, ok := w.live[key]
+		known = ok
+		answered = ok && t.lastIn.After(sent)
+		return !ok || answered
+	}, deadline)
+	return answered, known
+}
+
 func (w *wireWatch) linkTo(link layers.LinkType) {
 	w.mu.Lock()
 	w.link = link
 	w.mu.Unlock()
+}
+
+func (w *wireWatch) setInjector(fn func([]byte) error) {
+	w.mu.Lock()
+	w.inject = fn
+	w.mu.Unlock()
+}
+
+func (w *wireWatch) setPhantom(ttl uint8, force bool) {
+	w.mu.Lock()
+	w.phantomTTL, w.phantomForce = ttl, force
+	w.mu.Unlock()
+}
+
+func (w *wireWatch) injectPhantomLocked(pkt gopacket.Packet, tcp *layers.TCP) {
+	if w.inject == nil || w.phantomTTL == 0 {
+		return
+	}
+	ip4, ok := pkt.NetworkLayer().(*layers.IPv4)
+	if !ok {
+		return
+	}
+	decoy, ok := phantomDecoy(ip4.SrcIP, ip4.DstIP, tcp, w.phantomTTL)
+	if !ok {
+		return
+	}
+	frame := decoy
+	if link := pkt.LinkLayer(); link != nil {
+		head := link.LayerContents()
+		frame = make([]byte, 0, len(head)+len(decoy))
+		frame = append(frame, head...)
+		frame = append(frame, decoy...)
+	}
+	if err := w.inject(frame); err != nil {
+		stdlog.Printf("[PCAP] phantom inject: %v", err)
+	}
 }
 
 var patternDumps struct {
@@ -730,8 +838,8 @@ func noteBlockPattern(outcome protocol.DialOutcome, wire protocol.WireVerdict, p
 	case path != "":
 		saved = "saved to " + path
 	}
-	stdlog.Printf("[POLICY] new block pattern #%d after a %s dial (wire %s): its packets lie %.0f from the trained ones, past the bar %.0f that at most %.0f%% of trained blocks cross; capture %s",
-		p.ID, outcomeName(p.Outcome), p.Wire, p.Distance, p.Bar, 100*protocol.NoveltyFalseAlarm, saved)
+	stdlog.Printf("[POLICY] new block pattern #%d (%s, wire=%s, dist=%.0f/%.0f, %s)",
+		p.ID, outcomeName(p.Outcome), p.Wire, p.Distance, p.Bar, saved)
 	return p.ID
 }
 
@@ -965,24 +1073,33 @@ func presetOfSpec(spec *utls.ClientHelloSpec) (int, bool) {
 	suites, exts := cipherSet(spec.CipherSuites), extensionSet(spec.Extensions)
 	best, fewest := -1, 0
 	for i := 0; i < fingerprint.PresetCount(); i++ {
-		want, err := fingerprint.SpecFor(fingerprint.PresetAt(i))
-		if err != nil || !maps.Equal(cipherSet(want.CipherSuites), suites) {
+		if fingerprint.PresetRetired(i) {
 			continue
 		}
-		differ := 0
-		wanted := extensionSet(want.Extensions)
-		for kind := range wanted {
-			if !exts[kind] {
-				differ++
-			}
+		ids := []utls.ClientHelloID{fingerprint.PresetAt(i)}
+		if older, ok := fingerprint.NoPQHello(ids[0]); ok {
+			ids = append(ids, older)
 		}
-		for kind := range exts {
-			if !wanted[kind] {
-				differ++
+		for _, id := range ids {
+			want, err := fingerprint.SpecFor(id)
+			if err != nil || !maps.Equal(cipherSet(want.CipherSuites), suites) {
+				continue
 			}
-		}
-		if best < 0 || differ < fewest {
-			best, fewest = i, differ
+			differ := 0
+			wanted := extensionSet(want.Extensions)
+			for kind := range wanted {
+				if !exts[kind] {
+					differ++
+				}
+			}
+			for kind := range exts {
+				if !wanted[kind] {
+					differ++
+				}
+			}
+			if best < 0 || differ < fewest {
+				best, fewest = i, differ
+			}
 		}
 	}
 	return best, best >= 0

@@ -31,6 +31,21 @@ func SetServerIPv6(mode string) {
 	*ipv6Fallback = mode != "off"
 }
 
+func SetConns(prewarm, idle int) {
+	mobileMu.Lock()
+	defer mobileMu.Unlock()
+	*prewarmConns = prewarm
+	*idleConns = idle
+}
+
+func SetHelloBypass(frag, tcpSplit, evolve bool) {
+	mobileMu.Lock()
+	defer mobileMu.Unlock()
+	*helloFrag = frag || tcpSplit
+	*helloTCPSplit = tcpSplit
+	*autoEvolve = evolve
+}
+
 func Start(key, socks, logFile, fingerprint, dns, rules string, hwid bool) {
 	mobileMu.Lock()
 	if mobileRunning {

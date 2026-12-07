@@ -73,6 +73,47 @@ func wireTestFrame(t *testing.T, p wireTestPacket, at time.Time) gopacket.Packet
 	return pkt
 }
 
+func TestPhantomDecoyOverlapsTheHelloButDiesEarly(t *testing.T) {
+	const decoyTTL = 4
+	hello := wireTestFrame(t, wireTestPacket{seq: wireTestClientISN + 1, ack: wireTestServerISN + 1, payload: wireTestHello}, time.Now())
+	ip, _ := hello.NetworkLayer().(*layers.IPv4)
+	tcp, _ := hello.Layer(layers.LayerTypeTCP).(*layers.TCP)
+	if ip == nil || tcp == nil {
+		t.Fatal("hello segment did not decode")
+	}
+	if _, ok := phantomDecoy(ip.SrcIP, ip.DstIP, &layers.TCP{SrcPort: tcp.SrcPort, DstPort: tcp.DstPort}, decoyTTL); ok {
+		t.Fatal("phantomDecoy must refuse a segment carrying no payload")
+	}
+	raw, ok := phantomDecoy(ip.SrcIP, ip.DstIP, tcp, decoyTTL)
+	if !ok {
+		t.Fatal("phantomDecoy refused a valid hello segment")
+	}
+	decoy := gopacket.NewPacket(raw, layers.LayerTypeIPv4, gopacket.Default)
+	if e := decoy.ErrorLayer(); e != nil {
+		t.Fatalf("decoy did not decode cleanly: %v", e.Error())
+	}
+	dip, _ := decoy.NetworkLayer().(*layers.IPv4)
+	dtcp, _ := decoy.Layer(layers.LayerTypeTCP).(*layers.TCP)
+	if dip == nil || dtcp == nil {
+		t.Fatal("decoy is missing its ip or tcp layer")
+	}
+	if dip.TTL != decoyTTL {
+		t.Fatalf("decoy TTL %d, want %d so it dies before the server", dip.TTL, decoyTTL)
+	}
+	if !dip.SrcIP.Equal(ip.SrcIP.To4()) || !dip.DstIP.Equal(ip.DstIP.To4()) ||
+		dtcp.SrcPort != tcp.SrcPort || dtcp.DstPort != tcp.DstPort || dtcp.Seq != tcp.Seq {
+		t.Fatal("decoy must overlap the real segment's four-tuple and sequence")
+	}
+	if len(dtcp.Payload) != len(tcp.Payload) {
+		t.Fatalf("decoy carries %d payload bytes, want %d to cover the hello record", len(dtcp.Payload), len(tcp.Payload))
+	}
+	for _, b := range dtcp.Payload {
+		if b != 0 {
+			t.Fatal("decoy payload must be all zero so the inspector's reassembled hello is not a valid TLS record")
+		}
+	}
+}
+
 func wireTestVerdict(t *testing.T, packets []wireTestPacket, alive bool) protocol.WireVerdict {
 	t.Helper()
 	w := newWireWatch()

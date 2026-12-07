@@ -251,11 +251,11 @@ func setupLogging() {
 	if lvl := os.Getenv("WHISPERA_LOG_LEVEL"); lvl != "" {
 		log.SetLevel(logger.ParseLevel(lvl))
 	}
-	stdlog.Printf("Whispera Client v%s starting...", Version)
 }
 
 func loadClientConfig() *config.ClientConfig {
 	var cfg *config.ClientConfig
+	keyName := ""
 
 	if *connKey != "" {
 		key, err := config.ParseConnectionKey(*connKey)
@@ -263,8 +263,7 @@ func loadClientConfig() *config.ClientConfig {
 			fatalf("Failed to parse connection key: %v", err)
 		}
 		cfg = key.ToClientConfig()
-		stdlog.Printf("Loaded config from key: %s", key.Name)
-		stdlog.Printf("Server: %s (transport: %s, obfuscation: %s)", key.GetPrimaryServer(), key.Transport, key.ObfsPreset)
+		keyName = strings.TrimSpace(key.Name)
 	} else if *configPath != "" {
 		var loadErr error
 		cfg, loadErr = config.LoadClient(*configPath)
@@ -283,7 +282,6 @@ func loadClientConfig() *config.ClientConfig {
 
 	if *userKey != "" && cfg.PSK == "" {
 		cfg.PSK = *userKey
-		stdlog.Printf("ML mode: user-key PSK set")
 	}
 
 	if cfg.Server == "" && cfg.ServerTCP == "" {
@@ -297,17 +295,17 @@ func loadClientConfig() *config.ClientConfig {
 			continue
 		}
 		if _, _, err := net.SplitHostPort(a.addr); err != nil {
-			fatalf("%s = %q has no port: write it as host:port (the server listens on 443 unless whispera.listen_addr says otherwise)", a.field, a.addr)
+			fatalf("%s = %q has no port: write it as host:port", a.field, a.addr)
 		}
 	}
 
-	stdlog.Printf("Starting Whispera Client v%s", Version)
-	stdlog.Printf("Server: %s", cfg.Server)
-	if cfg.ServerTCP != "" {
-		stdlog.Printf("TCP Fallback: %s", cfg.ServerTCP)
+	if keyName != "" {
+		stdlog.Printf("Whispera %s starting (key %q, server %s)", Version, keyName, cfg.Server)
+	} else {
+		stdlog.Printf("Whispera %s starting (server %s)", Version, cfg.Server)
 	}
-	if cfg.ObfsPreset != "" {
-		stdlog.Printf("Obfuscation: %s", cfg.ObfsPreset)
+	if cfg.ServerTCP != "" && cfg.ServerTCP != cfg.Server {
+		stdlog.Printf("Fallback TCP server: %s", cfg.ServerTCP)
 	}
 
 	return cfg

@@ -133,14 +133,14 @@ func describeHello(hello []byte, records int, choice dialChoice) (string, error)
 	}
 	var fields []string
 	if choice.netFingerprint {
-		fields = append(fields, "tls.handshake.fingerprint="+choice.fingerprint)
+		fields = append(fields, "fp="+choice.fingerprint)
 	}
 	if choice.netRecords {
-		fields = append(fields, fmt.Sprintf("tls.record.count=%d", records))
+		fields = append(fields, fmt.Sprintf("records=%d", records))
 	}
 	if choice.netDropPQ {
 		_, shares := helloGroups(spec)
-		fields = append(fields, "tls.handshake.extensions_key_share_group="+strings.Join(shares, ","))
+		fields = append(fields, "keyshare="+strings.Join(shares, ","))
 	}
 	return strings.Join(fields, " "), nil
 }
@@ -148,10 +148,10 @@ func describeHello(hello []byte, records int, choice dialChoice) (string, error)
 func logHello(src, dst string, hello []byte, records int, choice dialChoice) {
 	fields, err := describeHello(hello, records, choice)
 	if err != nil {
-		stdlog.Printf("[PCAP] hello %s > %s could not be read: %v", src, dst, err)
+		stdlog.Printf("[PCAP] hello %s -> %s parse failed: %v", src, dst, err)
 		return
 	}
 	if fields != "" {
-		stdlog.Printf("[PCAP] hello %s > %s set by the policy net: %s", src, dst, fields)
+		stdlog.Printf("[PCAP] hello %s -> %s (%s)", src, dst, fields)
 	}
 }

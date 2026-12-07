@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
+	"math"
 	mrand "math/rand"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +33,7 @@ func (d camoDialer) DialContext(ctx context.Context, network string, dest singM.
 	if dial == nil {
 		return nil, fmt.Errorf("stream-mux: no whispera dialer")
 	}
-	c, err := dial(ctx)
+	c, err := dial(withChainGuard(ctx, chainHold))
 	if err != nil {
 		return nil, err
 	}
@@ -58,11 +60,14 @@ type muxTransport struct {
 
 func (t *muxTransport) Read(p []byte) (int, error) {
 	n, err := t.Conn.Read(p)
-	if n > 0 && t.read.Add(int64(n)) == int64(n) {
-		t.m.noteMuxTransport(false)
+	if n > 0 {
+		t.m.muxLastRead.Store(time.Now().UnixNano())
+		if t.read.Add(int64(n)) == int64(n) {
+			t.m.noteMuxTransport(false)
+		}
 	}
-	if err != nil && t.ended.CompareAndSwap(false, true) && t.read.Load() == 0 {
-		t.m.noteMuxTransport(time.Since(t.opened) < muxRefuseWindow)
+	if err != nil && t.ended.CompareAndSwap(false, true) && t.read.Load() == 0 && time.Since(t.opened) < muxRefuseWindow {
+		t.m.noteMuxTransport(true)
 	}
 	return n, err
 }
@@ -97,7 +102,7 @@ func (m *Manager) muxOverflowOn() bool {
 
 func (m *Manager) noteMuxOverflow() {
 	if m.muxOverflowed.CompareAndSwap(false, true) {
-		stdlog.Printf("[INFO] new flows arrived while a handshake to the server was still running or %d had gone out within %s, so they share a stream-mux session until the handshakes pause", helloChainSafe, helloChainGap+helloChainSlack)
+		stdlog.Printf("[MUX] burst overflow: sharing stream-mux until handshakes pause")
 	}
 }
 
@@ -106,7 +111,7 @@ func (m *Manager) noteMuxTransport(refused bool) {
 	if !refused {
 		m.muxRefusals.Store(0)
 		if m.muxRetries.Swap(0) > 0 {
-			stdlog.Printf("[INFO] the server speaks stream-mux now, so new flows overflow into stream-mux again")
+			stdlog.Printf("[MUX] stream-mux working again")
 		}
 		return
 	}
@@ -121,9 +126,21 @@ func (m *Manager) noteMuxTransport(refused bool) {
 		return
 	}
 	m.muxRetries.Add(1)
+	m.muxOverflowed.Store(false)
+	m.resetStreamMux()
 	m.idle.reopen()
 	m.selector.startDatagramLane()
-	stdlog.Printf("[WARN] the server closed stream-mux sessions right after the handshake without sending a byte, so it does not speak stream-mux: each flow gets its own connection, at most %d handshakes in a quick chain, and stream-mux is tried again after %d more flows", helloChainSafe, flows)
+	stdlog.Printf("[MUX] server closed stream-mux unanswered -> using per-flow (retry after %d flows)", flows)
+}
+
+func (m *Manager) resetStreamMux() {
+	m.smMu.Lock()
+	c := m.smClient
+	m.smClient = nil
+	m.smMu.Unlock()
+	if c != nil {
+		c.Close()
+	}
 }
 
 func (d camoDialer) ListenPacket(ctx context.Context, dest singM.Socksaddr) (net.PacketConn, error) {
@@ -162,17 +179,348 @@ type decoyLeaveConn struct {
 
 type downAcct struct{ down atomic.Int64 }
 
-const downstreamCapDefault = 7 << 10
+const (
+	downstreamCapMin      = 7 << 10
+	downstreamCapDefault  = 10 << 10
+	downstreamCapMax      = 56 << 10
+	downstreamCapHeadroom = 5 << 10
+)
 
-var downstreamCapBytes = downstreamCap()
+var (
+	downstreamCapBytes, downstreamCapFixed = downstreamCapConfig()
+)
 
-func downstreamCap() int64 {
+func downstreamCapConfig() (int64, bool) {
 	if v := os.Getenv("WHISPERA_DOWNSTREAM_CAP"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return int64(n)
+			return int64(n), true
 		}
 	}
-	return downstreamCapDefault
+	return downstreamCapDefault, false
+}
+
+func safeDownstreamCap(freezeDown int64) int64 {
+	if freezeDown <= 0 {
+		return downstreamCapDefault
+	}
+	budget := freezeDown - downstreamCapHeadroom
+	if budget < downstreamCapMin {
+		return downstreamCapMin
+	}
+	if budget > downstreamCapMax {
+		return downstreamCapMax
+	}
+	return budget
+}
+
+type transportMode int
+
+const (
+	modeReuse transportMode = iota
+	modeCap
+	modeMux
+	modePrewarm
+	transportModes
+)
+
+var transportModeNames = [transportModes]string{"reuse", "cap", "mux", "prewarm"}
+
+const (
+	modeWindowPlays   = 200
+	modeWindowAge     = 30 * time.Minute
+	modeExplore       = 0.5
+	modeLatencyScale  = 2 * time.Second
+	modeLatencyWeight = 0.3
+	modeProbeWait     = 1500 * time.Millisecond
+	modeLeaderMargin  = 0.02
+
+	prewarmIdle = time.Minute
+	prewarmHold = 125 * time.Second
+)
+
+func (t transportMode) String() string { return transportModeNames[t] }
+
+func (t transportMode) capped() bool { return t == modeCap || t == modePrewarm }
+
+func forcedTransportMode() (transportMode, bool) {
+	name := os.Getenv("WHISPERA_TRANSPORT_MODE")
+	for mode, n := range transportModeNames {
+		if name == n {
+			return transportMode(mode), true
+		}
+	}
+	return modeReuse, false
+}
+
+func modeReward(firstByte time.Duration) float64 {
+	return 1 - modeLatencyWeight*math.Min(1, float64(firstByte)/float64(modeLatencyScale))
+}
+
+type modePlay struct {
+	mode   transportMode
+	reward float64
+	at     time.Time
+}
+
+type networkModes struct {
+	frozen  bool
+	downCap int64
+	plays   []modePlay
+	leader  transportMode
+}
+
+func (n *networkModes) trim(now time.Time) {
+	cut := 0
+	for cut < len(n.plays) && (len(n.plays)-cut > modeWindowPlays || now.Sub(n.plays[cut].at) > modeWindowAge) {
+		cut++
+	}
+	n.plays = slices.Delete(n.plays, 0, cut)
+}
+
+type modeSelector struct {
+	mu   sync.Mutex
+	nets map[string]*networkModes
+}
+
+func (s *modeSelector) networkLocked(network string) *networkModes {
+	if s.nets == nil {
+		s.nets = map[string]*networkModes{}
+	}
+	n, ok := s.nets[network]
+	if !ok {
+		n = &networkModes{leader: modeCap, downCap: downstreamCapBytes}
+		s.nets[network] = n
+	}
+	return n
+}
+
+func (s *modeSelector) sawVolumeFreeze(network string) {
+	s.sawVolumeFreezeAt(network, 0)
+}
+
+func (s *modeSelector) sawVolumeFreezeAt(network string, freezeDown int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	if !downstreamCapFixed && freezeDown > 0 {
+		learned := safeDownstreamCap(freezeDown)
+		if n.downCap == 0 || learned < n.downCap {
+			n.downCap = learned
+		}
+	}
+	if !n.frozen {
+		n.frozen = true
+		stdlog.Printf("[MODE] %s: freeze detected at %d KB -> cap %d KB, testing cap / prewarm / mux",
+			network, max(freezeDown, 16<<10)>>10, n.downCap>>10)
+	}
+}
+
+func (s *modeSelector) downCapFor(network string) int64 {
+	if downstreamCapFixed {
+		return downstreamCapBytes
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	if n.downCap > 0 {
+		return n.downCap
+	}
+	return downstreamCapBytes
+}
+
+func (s *modeSelector) volumeFrozen(network string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.networkLocked(network).frozen
+}
+
+func (s *modeSelector) pick(network string, muxOK, prewarmOK bool) transportMode {
+	if mode, forced := forcedTransportMode(); forced {
+		return mode
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	if !n.frozen {
+		return modeReuse
+	}
+	n.trim(time.Now())
+	var sum, count [transportModes]float64
+	for _, p := range n.plays {
+		sum[p.mode] += p.reward
+		count[p.mode]++
+	}
+	pick, pickScore := modeCap, math.Inf(-1)
+	leader, leaderMean := n.leader, -1.0
+	if count[n.leader] > 0 {
+		leaderMean = sum[n.leader]/count[n.leader] + modeLeaderMargin
+	}
+	for _, mode := range []transportMode{modeCap, modePrewarm, modeMux} {
+		if mode == modeMux && !muxOK || mode == modePrewarm && !prewarmOK {
+			continue
+		}
+		score := math.Inf(1)
+		if count[mode] > 0 {
+			mean := sum[mode] / count[mode]
+			score = mean + modeExplore*math.Sqrt(math.Log(float64(len(n.plays)))/count[mode])
+			if mean > leaderMean {
+				leader, leaderMean = mode, mean
+			}
+		}
+		if score > pickScore {
+			pick, pickScore = mode, score
+		}
+	}
+	if leader != n.leader {
+		n.leader = leader
+		parts := make([]string, 0, transportModes)
+		for _, mode := range []transportMode{modeCap, modePrewarm, modeMux} {
+			if count[mode] > 0 {
+				parts = append(parts, fmt.Sprintf("%s %.2f (%d)", mode, sum[mode]/count[mode], int(count[mode])))
+			}
+		}
+		stdlog.Printf("[MODE] %s: %s, best is now %s", network, strings.Join(parts, " "), leader)
+	}
+	return pick
+}
+
+func (s *modeSelector) note(network string, mode transportMode, reward float64) {
+	if mode == modeReuse {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	if !n.frozen {
+		return
+	}
+	n.plays = append(n.plays, modePlay{mode: mode, reward: reward, at: time.Now()})
+	n.trim(time.Now())
+}
+
+func (m *Manager) transportFor(proto byte) (string, transportMode) {
+	network := currentNetwork()
+	if proto&^protocol.SpliceProtoBit == protoUDP {
+		return network, modeReuse
+	}
+	return network, m.modes.pick(network, !m.muxRefused(), m.prewarmConns > 0)
+}
+
+func (m *Manager) scoreFlow(network string, mode transportMode, opened time.Time, firstRead int64, quiet bool, frozen func() bool) {
+	switch {
+	case mode == modeReuse:
+	case quiet:
+		if frozen() {
+			m.modes.note(network, mode, 0)
+		}
+	case firstRead > 0:
+		m.modes.note(network, mode, modeReward(time.Unix(0, firstRead).Sub(opened)))
+	}
+}
+
+func probeFrozen(conn net.Conn) bool {
+	sent := time.Now()
+	if protocol.WriteFillerRecord(conn, 0) != nil {
+		return true
+	}
+	answered, known := sharedWire.answeredBy(conn.LocalAddr(), conn.RemoteAddr(), sent, sent.Add(modeProbeWait))
+	return known && !answered
+}
+
+type scoredConn struct {
+	*decoyLeaveConn
+	m         *Manager
+	network   string
+	mode      transportMode
+	opened    time.Time
+	firstRead atomic.Int64
+	lastRead  atomic.Int64
+	sawEnd    atomic.Bool
+	once      sync.Once
+}
+
+func (m *Manager) scored(conn net.Conn, network string, mode transportMode) net.Conn {
+	d, ok := conn.(*decoyLeaveConn)
+	if !ok {
+		return conn
+	}
+	c := &scoredConn{decoyLeaveConn: d, m: m, network: network, mode: mode, opened: time.Now()}
+	c.lastRead.Store(c.opened.UnixNano())
+	return c
+}
+
+func (c *scoredConn) Read(b []byte) (int, error) {
+	n, err := c.decoyLeaveConn.Read(b)
+	if n > 0 {
+		now := time.Now().UnixNano()
+		c.firstRead.CompareAndSwap(0, now)
+		c.lastRead.Store(now)
+	}
+	if errors.Is(err, io.EOF) {
+		c.sawEnd.Store(true)
+	}
+	return n, err
+}
+
+func (c *scoredConn) Close() error {
+	c.once.Do(func() {
+		quiet := !c.sawEnd.Load() && time.Since(time.Unix(0, c.lastRead.Load())) >= protocol.StreamStallSilence
+		c.m.scoreFlow(c.network, c.mode, c.opened, c.firstRead.Load(), quiet, func() bool {
+			stalled := time.Since(time.Unix(0, c.m.muxLastRead.Load())) >= protocol.StreamStallSilence
+			if stalled && c.mode == modeMux {
+				c.m.resetStreamMux()
+			}
+			return stalled
+		})
+	})
+	return c.decoyLeaveConn.Close()
+}
+
+func (m *Manager) wantPrewarm() {
+	m.prewarmWanted.Store(time.Now().UnixNano())
+	if m.prewarming.CompareAndSwap(false, true) {
+		safeGo("Prewarm", m.prewarmLoop)
+	}
+	select {
+	case m.prewarmKick <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) holdPrewarm() {
+	now := time.Now()
+	if prev := m.prewarmHeldUntil.Swap(now.Add(prewarmHold).UnixNano()); prev < now.UnixNano() && m.prewarming.Load() {
+		stdlog.Printf("[MODE] handshake dropped -> pausing prewarm for %s", prewarmHold)
+	}
+}
+
+func (m *Manager) prewarmDue() bool {
+	now := time.Now().UnixNano()
+	return now-m.prewarmWanted.Load() <= int64(prewarmIdle) && now >= m.prewarmHeldUntil.Load() && m.idle.room(m.prewarmConns)
+}
+
+func (m *Manager) prewarmLoop() {
+	for {
+		select {
+		case <-m.stopped:
+			return
+		case <-m.prewarmKick:
+		}
+		for m.prewarmDue() {
+			dial := m.dial()
+			if dial == nil {
+				break
+			}
+			conn, err := dial(withChainGuard(context.Background(), chainOverflow))
+			if err != nil {
+				if !errors.Is(err, errHelloNoRoom) {
+					m.holdPrewarm()
+				}
+				break
+			}
+			m.idle.putFresh(conn)
+		}
+	}
 }
 
 var openingProfile = []int{31, 40, 53, 64, 71, 96, 110, 118, 130}
@@ -184,7 +532,7 @@ func drawOpeningSize() int {
 const openingSizeMax = 130
 
 func openingShape() (writes, recCap int, replicate bool) {
-	if os.Getenv("WHISPERA_OPENING_RESHAPE") == "0" {
+	if os.Getenv("WHISPERA_OPENING_RESHAPE") != "1" {
 		return 3, 480, false
 	}
 	return upstreamShapedWrites, openingSizeMax, true
@@ -328,7 +676,16 @@ func (m *Manager) connectOverQUIC(ctx context.Context) bool {
 	return true
 }
 
-func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string, port uint16, overflow bool) (net.Conn, error) {
+func (m *Manager) liveContext() context.Context {
+	if m != nil && m.Module != nil {
+		if ctx := m.Context(); ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
+}
+
+func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string, port uint16, overflow bool, network string, mode transportMode) (net.Conn, error) {
 	dial := m.dial()
 	if dial == nil {
 		return nil, fmt.Errorf("direct: no camo dialer")
@@ -339,13 +696,16 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 	}
 	wantSplice := proto&protocol.SpliceProtoBit != 0
 	proto &^= protocol.SpliceProtoBit
+	if proto == protoUDP {
+		dialCtx = withUDPFlow(dialCtx)
+	}
 
 	keepAlive := protocol.KeepAliveEnabled()
 
 	var conn net.Conn
 	reused := false
-	if keepAlive {
-		if c := m.idle.take(m.selector.leversFit); c != nil {
+	if keepAlive && !protocol.MovedOff(ctx) {
+		if c := m.idle.take(m.selector.leversFit(proto == protoUDP)); c != nil {
 			conn, reused = c, true
 		}
 	}
@@ -378,21 +738,23 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 	}
 
 	header := flowHeader(hdrProto, addr, port, flowToken)
-	if _, err := conn.Write(header); err != nil {
-		conn.Close()
-		if !reused {
-			return nil, fmt.Errorf("direct connect header: %w", err)
-		}
-		fresh, derr := dialWithRetry(dialCtx, dial)
-		if derr != nil {
-			return nil, fmt.Errorf("direct dial: %w", derr)
-		}
-		conn = fresh
-		raw = protocol.NetConnOf(conn)
-		splice = wantSplice && protocol.SpliceEnabled() && raw != nil && !protocol.FullFrameEnabled()
+	if reused || splice || !protocol.QueueWrite(conn, header) {
 		if _, err := conn.Write(header); err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("direct connect header: %w", err)
+			if !reused {
+				return nil, fmt.Errorf("direct connect header: %w", err)
+			}
+			fresh, derr := dialWithRetry(dialCtx, dial)
+			if derr != nil {
+				return nil, fmt.Errorf("direct dial: %w", derr)
+			}
+			conn = fresh
+			raw = protocol.NetConnOf(conn)
+			splice = wantSplice && protocol.SpliceEnabled() && raw != nil && !protocol.FullFrameEnabled()
+			if _, err := conn.Write(header); err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("direct connect header: %w", err)
+			}
 		}
 	}
 
@@ -406,7 +768,7 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 		up.ShapeRecords(levers.Shaped)
 	}
 	down := up
-	stream := &keepAliveStream{Conn: base, up: up, down: down, m: m, base: base}
+	stream := &keepAliveStream{Conn: base, up: up, down: down, m: m, base: base, network: network, mode: mode, opened: time.Now()}
 	stream.lastRead.Store(time.Now().UnixNano())
 	if splice {
 		stream.down = protocol.NewFramedConn(raw, pad)
@@ -415,9 +777,15 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 	if len(flowToken) > 0 {
 		stream.pad = pad
 		stream.token = flowToken
-		stream.ctx = ctx
+		stream.ctx, stream.cancel = context.WithCancel(m.liveContext())
 		arm, chosen := protocol.ArmOf(conn)
 		stream.resumeDial = func(ctx context.Context) (net.Conn, error) {
+			if c := m.idle.takeFresh(m.selector.leversFit(false)); c != nil {
+				if m.prewarmConns > 0 {
+					m.wantPrewarm()
+				}
+				return c, nil
+			}
 			if chosen {
 				ctx = withResumedArm(ctx, arm)
 			}
@@ -550,13 +918,7 @@ func (m *Manager) noteConnectSilent(overIPv6 bool) bool {
 func (m *Manager) dropServerConns() {
 	m.idle.closeAll()
 	m.idle.reopen()
-	m.smMu.Lock()
-	client := m.smClient
-	m.smClient = nil
-	m.smMu.Unlock()
-	if client != nil {
-		client.Close()
-	}
+	m.resetStreamMux()
 }
 
 type serverIPv6Key struct{}
@@ -720,7 +1082,7 @@ func (m *Manager) openStreamMux(ctx context.Context, proto byte, addr string, po
 		}
 		return nil, fmt.Errorf("stream-mux dial: %w", err)
 	}
-	if _, err := conn.Write([]byte{proto}); err != nil {
+	if _, err := conn.Write([]byte{proto &^ protocol.SpliceProtoBit}); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("stream-mux proto write: %w", err)
 	}
@@ -759,11 +1121,32 @@ func (m *Manager) openStreamTCP(ctx context.Context, proto byte, addr string, po
 	if m.useStreamMux() {
 		return m.openStreamMux(ctx, proto, addr, port)
 	}
-	if !m.muxOverflowOn() {
-		return m.openStreamPerFlow(ctx, proto, addr, port, false)
-	}
+	network, mode := m.transportFor(proto)
 	held := withChainGuard(ctx, chainHold)
-	conn, err := m.openStreamPerFlow(held, proto, addr, port, !m.muxRefused())
+	reopenPerFlow := func(reopenCtx context.Context) (net.Conn, error) {
+		return m.openStreamPerFlow(withChainGuard(reopenCtx, chainHold), proto, addr, port, false, network, mode)
+	}
+	if mode == modeMux {
+		if conn, err := m.openStreamMux(held, proto, addr, port); err == nil {
+			scored := m.scored(conn, network, mode)
+			if m.muxProven.Load() {
+				return scored, nil
+			}
+			return newReplayConn(m.liveContext(), scored, reopenPerFlow), nil
+		}
+		mode = modeCap
+	}
+	if mode == modePrewarm {
+		m.wantPrewarm()
+	}
+	if !m.muxOverflowOn() || mode.capped() {
+		conn, err := m.openStreamPerFlow(ctx, proto, addr, port, false, network, mode)
+		if err == nil {
+			m.notePerFlowWhileRefused()
+		}
+		return conn, err
+	}
+	conn, err := m.openStreamPerFlow(held, proto, addr, port, !m.muxRefused() && proto != protoUDP, network, mode)
 	if err == nil {
 		m.notePerFlowWhileRefused()
 	}
@@ -774,14 +1157,11 @@ func (m *Manager) openStreamTCP(ctx context.Context, proto byte, addr string, po
 	if m.muxProven.Load() {
 		return m.openStreamMux(held, proto, addr, port)
 	}
-	perFlow := func() (net.Conn, error) {
-		return m.openStreamPerFlow(withChainGuard(context.WithoutCancel(ctx), chainHold), proto, addr, port, false)
-	}
 	conn, err = m.openStreamMux(held, proto, addr, port)
 	if err != nil {
-		return perFlow()
+		return reopenPerFlow(ctx)
 	}
-	return &replayConn{conn: conn, reopen: perFlow}, nil
+	return newReplayConn(m.liveContext(), conn, reopenPerFlow), nil
 }
 
 const muxReplayLimit = 64 << 10
@@ -789,9 +1169,19 @@ const muxReplayLimit = 64 << 10
 type replayConn struct {
 	mu       sync.Mutex
 	conn     net.Conn
-	reopen   func() (net.Conn, error)
+	reopen   func(context.Context) (net.Conn, error)
 	sent     []byte
 	answered atomic.Bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func newReplayConn(parent context.Context, conn net.Conn, reopen func(context.Context) (net.Conn, error)) *replayConn {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return &replayConn{conn: conn, reopen: reopen, ctx: ctx, cancel: cancel}
 }
 
 func (c *replayConn) current() net.Conn {
@@ -846,7 +1236,11 @@ func (c *replayConn) replay(failed net.Conn) bool {
 	}
 	reopen := c.reopen
 	c.reopen = nil
-	fresh, err := reopen()
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fresh, err := reopen(ctx)
 	if err != nil {
 		return false
 	}
@@ -856,11 +1250,16 @@ func (c *replayConn) replay(failed net.Conn) bool {
 	}
 	failed.Close()
 	c.conn, c.sent = fresh, nil
-	stdlog.Printf("[INFO] a flow sent into a stream-mux session the server closed unanswered went again on its own connection")
+	stdlog.Printf("[MUX] unanswered stream-mux flow retried on per-flow")
 	return true
 }
 
-func (c *replayConn) Close() error                       { return c.current().Close() }
+func (c *replayConn) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return c.current().Close()
+}
 func (c *replayConn) LocalAddr() net.Addr                { return c.current().LocalAddr() }
 func (c *replayConn) RemoteAddr() net.Addr               { return c.current().RemoteAddr() }
 func (c *replayConn) SetDeadline(t time.Time) error      { return c.current().SetDeadline(t) }

@@ -59,11 +59,11 @@ func TestHelloMarksWhatTheNetSet(t *testing.T) {
 		hasnt  []string
 	}{
 		{"the net picked every axis", dialChoice{fingerprint: "Chrome-auto", netFingerprint: true, netRecords: true, netDropPQ: true},
-			[]string{"tls.handshake.fingerprint=Chrome-auto", "tls.record.count=4", "tls.handshake.extensions_key_share_group="}, nil},
+			[]string{"fp=Chrome-auto", "records=4", "keyshare="}, nil},
 		{"records came from config", dialChoice{fingerprint: "Chrome-auto", netFingerprint: true},
-			[]string{"tls.handshake.fingerprint=Chrome-auto"}, []string{"tls.record.count", "key_share"}},
+			[]string{"fp=Chrome-auto"}, []string{"records=", "keyshare="}},
 		{"only drop-PQ was the net's", dialChoice{fingerprint: "Chrome-auto", netDropPQ: true},
-			[]string{"tls.handshake.extensions_key_share_group="}, []string{"fingerprint", "tls.record.count"}},
+			[]string{"keyshare="}, []string{"fp=", "records="}},
 	}
 	for _, c := range cases {
 		line, err := describeHello(hello, records, c.choice)
@@ -98,7 +98,7 @@ func TestHelloLoggedWhenCaptureLagsBehindTheHandshake(t *testing.T) {
 	sent := time.Now()
 	w.settle(wireTestClient, wireTestServer, 0, true)
 	w.see(wireTestFrame(t, wireTestPacket{seq: wireTestClientISN + 1, ack: wireTestServerISN + 1, data: helloTestRecords(helloTestMessage(t), 1)[0]}, sent))
-	if !strings.Contains(out.String(), "set by the policy net: tls.handshake.fingerprint=Chrome-auto") {
+	if !strings.Contains(out.String(), "(fp=Chrome-auto)") {
 		t.Fatalf("a hello captured after its handshake had succeeded was not logged:\n%s", out.String())
 	}
 	if len(w.flows) != 0 {

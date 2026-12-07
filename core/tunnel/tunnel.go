@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -69,6 +71,16 @@ type Manager struct {
 
 	idle idleSet
 
+	modes            modeSelector
+	prewarming       atomic.Bool
+	prewarmConns     int
+	prewarmKick      chan struct{}
+	stopped          chan struct{}
+	stopOnce         sync.Once
+	prewarmWanted    atomic.Int64
+	prewarmHeldUntil atomic.Int64
+	muxLastRead      atomic.Int64
+
 	connMu    sync.RWMutex
 	sessionID uint32
 
@@ -118,6 +130,7 @@ func newASNBypassDialer(cfg *Config) *asnbypass.Dialer {
 	}
 	return asnbypass.NewDialer(&asnbypass.Config{
 		EnableTLSFragmentation: !cfg.TLSFragmentDisabled && os.Getenv("WHISPERA_HELLO_FRAG") != "0",
+		TCPSplitOnly:           cfg.TLSTCPSplit || os.Getenv("WHISPERA_TCP_SPLIT") == "1",
 		TLSFragmentSize:        cfg.TLSFragmentSize,
 		FragmentDelayMinMs:     minMs,
 		FragmentDelayMaxMs:     maxMs,
@@ -130,9 +143,24 @@ func newASNBypassDialer(cfg *Config) *asnbypass.Dialer {
 var (
 	serverInterface atomic.Value
 	bindFailed      atomic.Bool
+	mssClampFailed  atomic.Bool
 )
 
+const serverMSSClampDefault = 1360
+
+func serverMSSClamp() int {
+	if v := strings.TrimSpace(os.Getenv("WHISPERA_MSS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return serverMSSClampDefault
+}
+
 func bindDefaultRoute(network, address string, c syscall.RawConn) error {
+	if err := clampServerMSS(network, c, serverMSSClamp()); err != nil && mssClampFailed.CompareAndSwap(false, true) {
+		stdlog.Printf("[WARN] could not clamp the server connection MSS, so a middle hop with a smaller MTU and filtered ICMP can black-hole large transfers: %v", err)
+	}
 	index, name := defaultRouteInterface()
 	if index == 0 {
 		return nil
@@ -144,7 +172,7 @@ func bindDefaultRoute(network, address string, c syscall.RawConn) error {
 		return nil
 	}
 	if old, _ := serverInterface.Swap(name).(string); old != name {
-		stdlog.Printf("[INFO] connections to the server leave by %s, the interface with the default route, past the routes of other VPN adapters", name)
+		stdlog.Printf("[NET] outbound interface: %s", name)
 	}
 	return nil
 }
@@ -179,6 +207,13 @@ func New(cfg *Config) (*Manager, error) {
 		Module:        base.NewModule(ModuleName, ModuleVersion, []string{"handshake.handler"}),
 		config:        cfg,
 		reconnectDone: make(chan struct{}),
+		prewarmKick:   make(chan struct{}, 1),
+		stopped:       make(chan struct{}),
+		prewarmConns:  DefaultPrewarmConns,
+	}
+	if cfg.ConnsSet {
+		m.idle.setLimit(cfg.IdleConns)
+		m.prewarmConns = min(max(cfg.PrewarmConns, 0), m.idle.limit())
 	}
 	var forceObfs int32
 	if cfg.ForceObfuscation {
@@ -222,6 +257,7 @@ func (m *Manager) Start() error {
 }
 
 func (m *Manager) Stop() error {
+	m.stopOnce.Do(func() { close(m.stopped) })
 	m.Disconnect()
 	m.PublishEvent(events.EventTypeModuleStopped, nil)
 	return m.Module.Stop()
@@ -261,12 +297,7 @@ func (m *Manager) connectInternal(ctx context.Context, isRotation bool) error {
 
 func (m *Manager) Disconnect() {
 	m.idle.closeAll()
-	m.smMu.Lock()
-	if m.smClient != nil {
-		m.smClient.Close()
-		m.smClient = nil
-	}
-	m.smMu.Unlock()
+	m.resetStreamMux()
 
 	if m.killSwitch != nil {
 		m.killSwitch.Disable()

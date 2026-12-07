@@ -244,10 +244,12 @@ func setupNetworking(cfg *config.ClientConfig) (*socks5.Module, *dns.Resolver, *
 		BypassResolver:   bypassDNSResolver,
 		RealResolver:     dohResolver.ResolveUpstream,
 		BlockTorrents:    true,
+		UDPHold:          *udpHold,
+		UDPHoldAlways:    *udpHoldAlways,
+		UDPHoldFrozen:    *udpHoldFrozen,
 	})
 	generateSocksAuth()
 	socksMod.SetAuthHandler(socksUser, socksPass)
-	stdlog.Printf("SOCKS5 auth enabled (user=%s)", socksUser)
 	fingerprint.SetCollectDir(filepath.Join(mlDefaultDataDir(), "fingerprints"))
 	socks5.CollectHook = func(b []byte) { _ = fingerprint.CollectRawClientHello(b) }
 

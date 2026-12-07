@@ -52,9 +52,19 @@ func networkKey(ctx context.Context, serverAddr string) string {
 	}
 	key := hashNetwork(descriptor)
 	if prev := lastNetwork.Swap(&key); prev == nil || *prev != key {
-		stdlog.Printf("[DIAL] network %s: %s", key, descriptor)
+		stdlog.Printf("[NET] network %s (%s)", key, descriptor)
 	}
 	return key
+}
+
+func currentNetwork() string {
+	if key := platformNetwork.Load(); key != nil {
+		return *key
+	}
+	if key := lastNetwork.Load(); key != nil {
+		return *key
+	}
+	return ""
 }
 
 func routeSource(ctx context.Context, serverAddr string) (net.IP, bool) {

@@ -82,21 +82,21 @@ func TestIdleSetSkipsAConnectionDialedUnderLeversTheNetLeft(t *testing.T) {
 	var s idleSet
 	defer s.closeAll()
 	var sel selector
-	sel.wanted.Store(&protocol.ConnLevers{Migrate: true})
+	sel.wanted(false).Store(&protocol.ConnLevers{Migrate: true})
 
 	s.put(leveredConn{Conn: migrating, levers: protocol.ConnLevers{Migrate: true}})
 	s.put(leveredConn{Conn: plain})
 	time.Sleep(20 * time.Millisecond)
 
-	c := s.take(sel.leversFit)
+	c := s.take(sel.leversFit(false))
 	if c == nil {
 		t.Fatal("no connection handed out although one matches the net's levers")
 	}
 	if got, _ := protocol.LeversOf(c); !got.Migrate {
 		t.Fatal("handed out a connection without migration after the net switched to it: the next big download freezes again")
 	}
-	if pooled(&s) != 0 {
-		t.Fatal("the stale connection is still parked")
+	if pooled(&s) != 1 {
+		t.Fatal("the connection dialed under other levers was closed instead of staying parked for the flows that want it")
 	}
 }
 

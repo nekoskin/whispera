@@ -8,6 +8,11 @@ import (
 	"github.com/nekoskin/whispera/core/protocol"
 )
 
+const (
+	DefaultPrewarmConns = 2
+	DefaultIdleConns    = 8
+)
+
 type TunnelState int
 
 const (
@@ -116,8 +121,14 @@ type Config struct {
 	// A flag, not just WHISPERA_HELLO_FRAG, because a Windows service takes no
 	// env. Zero value keeps fragmentation on.
 	TLSFragmentDisabled bool
+	TLSTCPSplit         bool
+	AutoEvolveDisabled  bool
 
 	ForceSNI string
+
+	PrewarmConns int
+	IdleConns    int
+	ConnsSet     bool
 }
 
 func DefaultConfig() *Config {

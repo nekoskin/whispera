@@ -326,7 +326,7 @@ func TestUnansweredMuxFlowGoesAgainOnItsOwnConnection(t *testing.T) {
 		got <- b
 		_, _ = freshPeer.Write([]byte("reply"))
 	}()
-	c := &replayConn{conn: dead, reopen: func() (net.Conn, error) { return fresh, nil }}
+	c := newReplayConn(context.Background(), dead, func(context.Context) (net.Conn, error) { return fresh, nil })
 	if _, err := c.Write([]byte("hello")); err != nil {
 		t.Fatalf("a write into a stream-mux session the server dropped failed instead of going again on its own connection: %v", err)
 	}
@@ -344,10 +344,87 @@ func TestUnansweredMuxFlowGoesAgainOnItsOwnConnection(t *testing.T) {
 		answeredPeer.Close()
 	}()
 	reopened := false
-	c = &replayConn{conn: answered, reopen: func() (net.Conn, error) { reopened = true; return nil, io.EOF }}
+	c = newReplayConn(context.Background(), answered, func(context.Context) (net.Conn, error) { reopened = true; return nil, io.EOF })
 	b := make([]byte, 1)
 	_, _ = c.Read(b)
 	if _, err := c.Read(b); err == nil || reopened {
 		t.Fatal("a flow the server had already answered was sent again, which could repeat a request")
+	}
+}
+
+func TestIdleZeroByteMuxCloseDoesNotProveStreamMux(t *testing.T) {
+	m := newTestManager(t)
+	m.muxRefusals.Store(1)
+	local, remote := net.Pipe()
+	remote.Close()
+	mt := &muxTransport{Conn: local, m: m, opened: time.Now().Add(-2 * muxRefuseWindow)}
+	var b [1]byte
+	_, _ = mt.Read(b[:])
+	if m.muxProven.Load() {
+		t.Fatal("a zero-byte close past the refuse window marked stream-mux as proven")
+	}
+	if m.muxRefusals.Load() != 1 {
+		t.Fatalf("muxRefusals = %d, want 1", m.muxRefusals.Load())
+	}
+}
+
+func TestStreamMuxClientResetsOnRefusalAndStall(t *testing.T) {
+	m := newTestManager(t)
+	if _, err := m.getStreamMuxClient(); err != nil {
+		t.Fatal(err)
+	}
+	for range muxRefusalsToFallback {
+		m.noteMuxTransport(true)
+	}
+	m.smMu.Lock()
+	clientAfterRefusal := m.smClient
+	m.smMu.Unlock()
+	if clientAfterRefusal != nil {
+		t.Fatal("stream-mux client stayed cached after fallback to per-flow")
+	}
+
+	m.muxRefusedFlows.Store(0)
+	if _, err := m.getStreamMuxClient(); err != nil {
+		t.Fatal(err)
+	}
+	m.modes.sawVolumeFreeze("home")
+	local, remote := net.Pipe()
+	defer remote.Close()
+	sc := m.scored(newDecoyLeaveConn(local), "home", modeMux).(*scoredConn)
+	old := time.Now().Add(-2 * protocol.StreamStallSilence).UnixNano()
+	sc.lastRead.Store(old)
+	m.muxLastRead.Store(old)
+	_ = sc.Close()
+	m.smMu.Lock()
+	clientAfterStall := m.smClient
+	m.smMu.Unlock()
+	if clientAfterStall != nil {
+		t.Fatal("stream-mux client stayed cached after a stalled mux flow")
+	}
+}
+
+func TestReplayConnCloseCancelsInFlightReopen(t *testing.T) {
+	dead, deadPeer := net.Pipe()
+	deadPeer.Close()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	c := newReplayConn(context.Background(), dead, func(ctx context.Context) (net.Conn, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	go func() {
+		_, err := c.Write([]byte("hi"))
+		done <- err
+	}()
+	<-started
+	_ = c.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("write succeeded after Close canceled reopen")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replayConn.Close did not cancel an in-flight reopen")
 	}
 }

@@ -63,3 +63,35 @@ func TestLiveDeathsAreTrainable(t *testing.T) {
 		}
 	}
 }
+
+func TestDialOutcomeAndSelectionReason(t *testing.T) {
+	if got := dialOutcome(dialRow{stage: dialStageConnect, symptom: protocol.SymptomTCPSilent}); got != "conn-dead" {
+		t.Fatalf("connect failure outcome = %q, want conn-dead", got)
+	}
+	if got := dialOutcome(dialRow{stage: dialStageLiveEnd, symptom: protocol.SymptomStall}); got != "live-dead" {
+		t.Fatalf("live end outcome = %q, want live-dead", got)
+	}
+	const ctx = "reason-order-test|net|joint"
+	r1, s1 := pickDialReason(ctx, 0)
+	if r1 != "first dial" {
+		t.Fatalf("first reason = %q, want first dial", r1)
+	}
+	noteDialSymptom(ctx, s1, protocol.SymptomHelloSilent)
+	r2, s2 := pickDialReason(ctx, 0)
+	if r2 != "retry (no ServerHello)" {
+		t.Fatalf("second reason = %q, want retry (no ServerHello)", r2)
+	}
+	r3, s3 := pickDialReason(ctx, 1)
+	if r3 != "switch from arm 0 (no ServerHello)" {
+		t.Fatalf("third reason = %q, want switch from arm 0 (no ServerHello)", r3)
+	}
+	noteDialSymptom(ctx, s3, protocol.SymptomOK)
+	noteDialSymptom(ctx, s2, protocol.SymptomHelloSilent)
+	r4, _ := pickDialReason(ctx, 1)
+	if r4 != "kept" {
+		t.Fatalf("fourth reason = %q, want kept", r4)
+	}
+	if got := dialRowReason(dialRow{ctx: ctx, arm: 81, stage: dialStageLiveEnd, symptom: protocol.SymptomStall, reason: r2}); got != "live: stall" {
+		t.Fatalf("live end reason = %q, want live: stall", got)
+	}
+}

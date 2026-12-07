@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	stdlog "log"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/nekoskin/whispera/core/protocol"
+	"github.com/nekoskin/whispera/core/protocol/fingerprint"
 )
 
 const (
@@ -17,7 +19,17 @@ const (
 	helloChainSafe        = 3
 	helloLimitRelaxChains = 8
 	helloLimitRelaxMax    = 128
+	helloMinGap           = 60 * time.Millisecond
+	helloBurstWindow      = time.Minute
+	escalatedFreezeSpan   = 10 * time.Minute
+	deadProbeGapFirst     = helloChainGap + helloChainSlack
+	deadProbeGapMax       = time.Minute
 )
+
+type helloFingerprint struct {
+	preset int
+	dropPQ bool
+}
 
 var errHelloNoRoom = errors.New("whispera: no room for another hello to the server right now")
 
@@ -74,17 +86,24 @@ type helloNet struct {
 	relaxChains int
 	suspect     *helloMark
 	lastFailed  bool
+	dropped     int
+	recent      []time.Time
 	single      chan struct{}
+	held        helloFingerprint
+	heldSince   time.Time
+	holding     bool
+	releasedSeq uint64
 }
 
 type helloGate struct {
-	mu   sync.Mutex
-	nets map[string]*helloNet
-	now  func() time.Time
+	mu     sync.Mutex
+	nets   map[string]*helloNet
+	now    func() time.Time
+	minGap time.Duration
 }
 
 func newHelloGate() *helloGate {
-	return &helloGate{nets: map[string]*helloNet{}, now: time.Now}
+	return &helloGate{nets: map[string]*helloNet{}, now: time.Now, minGap: helloMinGap}
 }
 
 var sharedHellos = newHelloGate()
@@ -98,12 +117,17 @@ func (g *helloGate) net(key string) *helloNet {
 	return n
 }
 
-func (g *helloGate) admit(ctx context.Context, key string, anyAlive func() bool) (func(), error) {
+func (g *helloGate) dead(key string, anyAlive func() bool) (*helloNet, bool) {
 	g.mu.Lock()
 	n := g.net(key)
-	dead := n.lastFailed
+	dropping, failed := n.dropped > 0, n.lastFailed
 	g.mu.Unlock()
-	if !dead || anyAlive() {
+	return n, dropping || failed && !anyAlive()
+}
+
+func (g *helloGate) admit(ctx context.Context, key string, anyAlive func() bool) (func(), error) {
+	n, dead := g.dead(key, anyAlive)
+	if !dead {
 		return func() {}, nil
 	}
 	select {
@@ -111,14 +135,75 @@ func (g *helloGate) admit(ctx context.Context, key string, anyAlive func() bool)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	g.mu.Lock()
-	dead = n.lastFailed
-	g.mu.Unlock()
-	if !dead || anyAlive() {
+	if _, dead = g.dead(key, anyAlive); !dead {
 		<-n.single
 		return func() {}, nil
 	}
+	if err := g.awaitProbe(ctx, n); err != nil {
+		<-n.single
+		return nil, err
+	}
 	return func() { <-n.single }, nil
+}
+
+func (g *helloGate) awaitProbe(ctx context.Context, n *helloNet) error {
+	for {
+		g.mu.Lock()
+		now := g.now()
+		at := n.nextProbe(now)
+		g.mu.Unlock()
+		if !now.Before(at) {
+			return nil
+		}
+		t := time.NewTimer(at.Sub(now))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+func (n *helloNet) nextProbe(now time.Time) time.Time {
+	if n.dropped == 0 {
+		return time.Time{}
+	}
+	gap := deadProbeGapFirst
+	for i := 1; i < n.dropped && gap < deadProbeGapMax; i++ {
+		gap *= 2
+	}
+	at := n.last.Add(min(gap, deadProbeGapMax))
+	if n.dropped >= helloChainSafe {
+		if room := n.burstRoomAt(now); room.After(at) {
+			return room
+		}
+	}
+	return at
+}
+
+func (n *helloNet) burstRoomAt(now time.Time) time.Time {
+	if n.burstCount(now) < helloChainSafe {
+		return now
+	}
+	return n.recent[0].Add(helloBurstWindow)
+}
+
+func (n *helloNet) burstCount(now time.Time) int {
+	count := 0
+	for _, at := range n.recent {
+		if now.Sub(at) < helloBurstWindow {
+			count++
+		}
+	}
+	return count
+}
+
+func (n *helloNet) noteStart(now time.Time) {
+	n.recent = append(n.recent, now)
+	if len(n.recent) > helloChainSafe {
+		n.recent = slices.Delete(n.recent, 0, len(n.recent)-helloChainSafe)
+	}
 }
 
 func (g *helloGate) start(ctx context.Context, key string) (*helloMark, error) {
@@ -128,6 +213,7 @@ func (g *helloGate) start(ctx context.Context, key string) (*helloMark, error) {
 		n := g.net(key)
 		now := g.now()
 		breakAt := n.last.Add(helloChainGap + helloChainSlack)
+		spacedAt := n.last.Add(g.minGap)
 		pos, gap := n.next(now)
 		if pos == 1 {
 			n.chain, n.run = &helloChain{}, 0
@@ -138,13 +224,14 @@ func (g *helloGate) start(ctx context.Context, key string) (*helloMark, error) {
 		}
 		paced := n.lastFailed && n.limit == 0 && pos > 1
 		capacity := !paced && (limit == 0 || len(n.chain.marks) < limit)
+		windowFull := guard == chainOverflow && n.burstCount(now) >= helloChainSafe
 		var inFlight *helloMark
 		if guard != 0 && pos > 1 && len(n.chain.marks) > 0 {
 			if prev := n.chain.marks[len(n.chain.marks)-1]; !prev.settled {
 				inFlight = prev
 			}
 		}
-		if capacity && inFlight == nil {
+		if capacity && inFlight == nil && !windowFull && !now.Before(spacedAt) {
 			n.run++
 			n.seq++
 			mark := &helloMark{chain: n.chain, seq: n.seq, pos: pos, gap: gap, done: make(chan struct{})}
@@ -152,14 +239,15 @@ func (g *helloGate) start(ctx context.Context, key string) (*helloMark, error) {
 				n.chain.marks = append(n.chain.marks, mark)
 			}
 			n.last = now
+			n.noteStart(now)
 			g.mu.Unlock()
 			return mark, nil
 		}
 		g.mu.Unlock()
-		if guard == chainOverflow {
+		if guard == chainOverflow && (!capacity || inFlight != nil || windowFull) {
 			return nil, errHelloNoRoom
 		}
-		if capacity {
+		if capacity && inFlight != nil {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -167,7 +255,11 @@ func (g *helloGate) start(ctx context.Context, key string) (*helloMark, error) {
 			}
 			continue
 		}
-		t := time.NewTimer(breakAt.Sub(now))
+		wake := breakAt
+		if capacity {
+			wake = spacedAt
+		}
+		t := time.NewTimer(wake.Sub(now))
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -203,7 +295,7 @@ func (g *helloGate) sent(key string) {
 }
 
 func (n *helloNet) noteCleanChain(key string, chain *helloChain) {
-	if n.limit == 0 || chain.counted || chain.passed() < len(chain.marks) {
+	if n.limit == 0 || n.suspect != nil || chain.counted || chain.passed() < len(chain.marks) {
 		return
 	}
 	chain.counted = true
@@ -212,11 +304,11 @@ func (n *helloNet) noteCleanChain(key string, chain *helloChain) {
 	}
 	n.cleanChains = 0
 	if n.limit++; n.limit <= helloChainSafe {
-		stdlog.Printf("[INFO] %s passed %d chains without a freeze, trying chains of %d hellos", key, n.relaxChains, n.limit)
+		stdlog.Printf("[HELLO] %d clean chains -> raising chain cap to %d", n.relaxChains, n.limit)
 		return
 	}
 	n.limit = 0
-	stdlog.Printf("[INFO] %s passed %d chains without a freeze, hello chains are no longer capped", key, n.relaxChains)
+	stdlog.Printf("[HELLO] %d clean chains -> chain cap removed", n.relaxChains)
 }
 
 func nextRelaxChains(current int) int {
@@ -226,21 +318,80 @@ func nextRelaxChains(current int) int {
 	return min(2*current, helloLimitRelaxMax)
 }
 
+func (g *helloGate) heldFingerprint(key string) (helloFingerprint, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := g.net(key)
+	return n.held, n.holding && g.now().Sub(n.heldSince) < escalatedFreezeSpan
+}
+
+func (g *helloGate) droppedCount(key string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.net(key).dropped
+}
+
+func (g *helloGate) releaseHold(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := g.net(key)
+	if !n.holding {
+		return
+	}
+	n.holding = false
+	n.dropped = 0
+	n.releasedSeq = n.seq
+	stdlog.Printf("[HELLO] held fingerprint exhausted while other profiles are alive: unlocking rotation")
+}
+
+func (g *helloGate) holdFingerprint(key string, n *helloNet, dropped helloFingerprint) {
+	now := g.now()
+	if n.holding && now.Sub(n.heldSince) < escalatedFreezeSpan {
+		return
+	}
+	n.held, n.holding, n.heldSince = dropped, true, now
+	pq := "PQ"
+	if dropped.dropPQ {
+		pq = "no-PQ"
+	}
+	hello := fingerprint.PresetAt(dropped.preset)
+	stdlog.Printf("[HELLO] silent drop: holding %s (%s) up to %s", hello.Str(), pq, escalatedFreezeSpan)
+}
+
 func (g *helloGate) failed(key string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.net(key).lastFailed
 }
 
-func (g *helloGate) settle(key string, mark *helloMark, result protocol.HandshakeResult, connectFailed bool) {
+func (n *helloNet) clearsSuspect(mark *helloMark) bool {
+	if n.suspect == nil || !mark.ok || mark.seq <= n.suspect.seq {
+		return false
+	}
+	if n.limit > 0 {
+		return mark.chain.passed() > n.suspect.chain.passed()
+	}
+	return true
+}
+
+func (g *helloGate) settle(key string, mark *helloMark, result protocol.HandshakeResult, connectFailed bool, sent helloFingerprint) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n := g.net(key)
 	switch {
 	case result == protocol.HandshakeOK:
-		n.lastFailed = false
+		if n.holding {
+			stdlog.Printf("[HELLO] recovered after %d silent drops: fingerprint unlocked", n.dropped)
+		}
+		n.lastFailed, n.dropped, n.holding = false, 0, false
 	case connectFailed || result != protocol.HandshakeLocal:
 		n.lastFailed = true
+	}
+	if result == protocol.HandshakeIncomplete {
+		if mark == nil || mark.seq > n.releasedSeq {
+			n.dropped++
+			g.holdFingerprint(key, n, sent)
+		}
 	}
 	if mark == nil {
 		return
@@ -251,7 +402,7 @@ func (g *helloGate) settle(key string, mark *helloMark, result protocol.Handshak
 	}
 	mark.ok = result == protocol.HandshakeOK
 	if result != protocol.HandshakeIncomplete {
-		if mark.ok && n.suspect != nil && mark.seq > n.suspect.seq {
+		if n.clearsSuspect(mark) {
 			n.suspect = nil
 		}
 		if mark.ok {
@@ -273,7 +424,7 @@ func (g *helloGate) settle(key string, mark *helloMark, result protocol.Handshak
 	if n.limit == 0 || limit < n.limit {
 		n.relaxChains = nextRelaxChains(n.relaxChains)
 		n.limit, n.cleanChains = limit, 0
-		stdlog.Printf("[INFO] %s drops hellos past %d in a chain spaced under %s, keeping chains to %d until %d chains pass",
-			key, limit, helloChainGap, limit, n.relaxChains)
+		stdlog.Printf("[HELLO] chain cap -> %d (bursts under %s dropped; testing higher after %d clean chains)",
+			limit, helloChainGap, n.relaxChains)
 	}
 }

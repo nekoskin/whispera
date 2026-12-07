@@ -10,10 +10,27 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func captureHint(err error) error {
 	return fmt.Errorf("%w; capturing needs libpcap and the CAP_NET_RAW capability", err)
+}
+
+func clampServerMSS(network string, c syscall.RawConn, mss int) error {
+	if mss <= 0 || !strings.HasPrefix(network, "tcp") {
+		return nil
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		return nil
+	}
+	var setErr error
+	if err := c.Control(func(fd uintptr) {
+		setErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, mss)
+	}); err != nil {
+		return err
+	}
+	return setErr
 }
 
 const (

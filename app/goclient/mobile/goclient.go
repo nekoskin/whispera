@@ -21,6 +21,14 @@ func SetServerIPv6(mode string) {
 	client.SetServerIPv6(mode)
 }
 
+func SetConns(prewarm, idle int) {
+	client.SetConns(prewarm, idle)
+}
+
+func SetHelloBypass(frag, tcpSplit, evolve bool) {
+	client.SetHelloBypass(frag, tcpSplit, evolve)
+}
+
 func SetNetwork(descriptor string) {
 	tunnel.SetNetwork(descriptor)
 }
