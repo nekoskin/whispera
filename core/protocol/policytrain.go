@@ -60,21 +60,56 @@ func polTrustStart() [polExperts]float64 {
 
 func laplace(alive, seen float64) float64 { return (alive + 1) / (seen + 2) }
 
-func expertScores(steps []PolicyStep, arms int) (rate, last []float64) {
+func expertScores(steps, deaths []PolicyStep, arms int) (rate, last []float64) {
+	presets := polPresets()
 	alive, seen := make([]float64, arms), make([]float64, arms)
 	lastAlive := make([]int, arms)
+	lastAliveAt := make([]int64, arms)
 	total, totalAlive := 0.0, 0.0
+	record := func(a int, ok bool, atMs int64) {
+		seen[a]++
+		lastAlive[a] = 0
+		if ok {
+			alive[a]++
+			lastAlive[a] = 1
+			lastAliveAt[a] = atMs
+		}
+	}
 	for _, s := range steps {
 		if s.Arm < 0 || s.Arm >= arms {
 			continue
 		}
-		seen[s.Arm]++
 		total++
-		lastAlive[s.Arm] = 0
 		if s.Outcome == DialAlive {
-			alive[s.Arm]++
 			totalAlive++
-			lastAlive[s.Arm] = 1
+			record(s.Arm, true, s.AtMs)
+			continue
+		}
+		if s.Outcome == DialHandshakeDead {
+			hello := JointArmHello(s.Arm, presets)
+			for a := 0; a < arms; a++ {
+				if JointArmHello(a, presets) == hello {
+					record(a, false, s.AtMs)
+				}
+			}
+			continue
+		}
+		for a := 0; a < arms; a++ {
+			if sameLevers(s.Arm, a, presets) {
+				record(a, false, s.AtMs)
+			}
+		}
+	}
+	for _, d := range deaths {
+		if d.Outcome != DialLiveDead || d.Arm < 0 || d.Arm >= arms {
+			continue
+		}
+		diedAt := d.AtMs + d.Measure.LiveFor.Milliseconds()
+		for a := 0; a < arms; a++ {
+			if sameLevers(d.Arm, a, presets) && (seen[a] == 0 || diedAt >= lastAliveAt[a]) {
+				seen[a]++
+				lastAlive[a] = 0
+			}
 		}
 	}
 	window := laplace(totalAlive, total)
@@ -83,7 +118,7 @@ func expertScores(steps []PolicyStep, arms int) (rate, last []float64) {
 		rate[a] = (alive[a] + window) / (seen[a] + 1)
 		last[a] = window
 		if seen[a] > 0 {
-			last[a] = laplace(float64(lastAlive[a]), 1)
+			last[a] = (float64(lastAlive[a]) + window) / 2
 		}
 	}
 	return rate, last
@@ -104,13 +139,16 @@ func (o *onlinePolicy) trustOf(ctx string) [polExperts]float64 {
 }
 
 func (o *onlinePolicy) verdictLocked(ctx string, nowMs int64, arms int) polVerdict {
-	steps := o.dials[ctx]
-	net, check := o.live.decide(steps, o.deaths[ctx], nowMs, o.chainOf(ctx), arms)
+	return o.verdictOf(ctx, o.dials[ctx], o.deaths[ctx], nowMs, arms)
+}
+
+func (o *onlinePolicy) verdictOf(ctx string, steps, deaths []PolicyStep, nowMs int64, arms int) polVerdict {
+	net, check := o.live.decide(steps, deaths, nowMs, o.chainOf(ctx), arms)
 	w := o.trustOf(ctx)
 	if w[expertNet] >= polTrustRetrain && check >= polAliveBar {
 		return polVerdict{mixed: net, net: net, check: check, trust: w}
 	}
-	rate, last := expertScores(polWindow(steps, polBlock-1), arms)
+	rate, last := expertScores(polWindow(steps, polBlock-1), deaths, arms)
 	netWeight := w[expertNet] * check
 	sum := netWeight + w[expertArmRate] + w[expertLastOutcome]
 	mixed := make([]float64, arms)
@@ -123,7 +161,7 @@ func (o *onlinePolicy) verdictLocked(ctx string, nowMs int64, arms int) polVerdi
 func (o *onlinePolicy) checkLocked(ctx string, arm int, alive bool) {
 	steps := o.dials[ctx]
 	net, _ := o.live.decide(steps, o.deaths[ctx], o.nowMs(), o.chainOf(ctx), polArms)
-	rate, last := expertScores(polWindow(steps, polBlock-1), polArms)
+	rate, last := expertScores(polWindow(steps, polBlock-1), o.deaths[ctx], polArms)
 	predicted := [polExperts]float64{net[arm], rate[arm], last[arm]}
 	w := o.trustOf(ctx)
 	sum := 0.0
@@ -175,7 +213,18 @@ type onlinePolicy struct {
 	patterns    []BlockPattern
 	lastPattern int
 
-	speed map[string][]armSpeed
+	speed       map[string][]armSpeed
+	smallFailed map[string]int64
+	liveDials   map[string][]liveDialRef
+}
+
+const polLiveDialLimit = 256
+
+type liveDialRef struct {
+	id   uint64
+	arm  int
+	atMs int64
+	dead bool
 }
 
 type armSpeed struct {
@@ -185,25 +234,29 @@ type armSpeed struct {
 
 func newOnlinePolicy() *onlinePolicy {
 	return &onlinePolicy{
-		live:    newPolParams(),
-		frozen:  newPolParams(),
-		dials:   map[string][]PolicyStep{},
-		deaths:  map[string][]PolicyStep{},
-		chain:   map[string][polChainDims]float64{},
-		anchor:  polAnchor,
-		now:     time.Now,
-		trust:   map[string][polExperts]float64{},
-		novelty: shippedNovelty(),
-		speed:   map[string][]armSpeed{},
+		live:        newPolParams(),
+		frozen:      newPolParams(),
+		dials:       map[string][]PolicyStep{},
+		deaths:      map[string][]PolicyStep{},
+		chain:       map[string][polChainDims]float64{},
+		anchor:      polAnchor,
+		now:         time.Now,
+		trust:       map[string][polExperts]float64{},
+		novelty:     shippedNovelty(),
+		speed:       map[string][]armSpeed{},
+		smallFailed: map[string]int64{},
+		liveDials:   map[string][]liveDialRef{},
 	}
 }
 
 const (
-	deadArmDecay     = 16
-	deadArmWeakFails = 3
-	polAliveBar      = 0.5
-	polLeverCost     = 0.02
-	polSpeedExplore  = 0.1
+	deadArmDecay       = 16
+	deadArmWeakFails   = 3
+	polAliveBar        = 0.5
+	polProbeFloor      = 0.05
+	polLeverCost       = 0.02
+	polSpeedExplore    = 0.1
+	smallHelloCooldown = time.Hour
 
 	reportedFreezeSpan = 120 * time.Second
 )
@@ -211,7 +264,8 @@ const (
 func leverUtility(scores []float64) []float64 {
 	out := make([]float64, len(scores))
 	for a, s := range scores {
-		out[a] = s - polLeverCost*(indicator(JointArmMigrates(a, polPresets()))+indicator(JointArmShaped(a, polPresets())))
+		presets := polPresets()
+		out[a] = s - polLeverCost*(indicator(JointArmMigrates(a, presets))+indicator(JointArmShaped(a, presets))+indicator(JointArmHolds(a, presets)))
 	}
 	return out
 }
@@ -219,14 +273,15 @@ func leverUtility(scores []float64) []float64 {
 func (o *onlinePolicy) aliveArms(ctx string, arms int, fits func(int) bool) int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	scores := o.verdictLocked(ctx, o.nowMs(), arms).mixed
+	nowMs := o.nowMs()
+	scores := o.verdictLocked(ctx, nowMs, arms).mixed
 	n := 0
 	for a := 0; a < arms; a++ {
 		if fits(a) && scores[a] >= polAliveBar {
 			n++
 		}
 	}
-	if n == 0 && probeArm(scores, fits, o.dials[ctx]) >= 0 {
+	if n == 0 && o.probeArmLocked(ctx, scores, fits, o.dials[ctx], nowMs) >= 0 {
 		n = 1
 	}
 	return n
@@ -275,33 +330,102 @@ func probeArm(scores []float64, fits func(int) bool, steps []PolicyStep) int {
 	if smallHelloFailed(steps) {
 		return -1
 	}
-	return bestFittingArm(leverUtility(scores), func(a int) bool { return fits(a) && JointArmDropPQ(a, polPresets()) })
+	arm := bestFittingArm(leverUtility(scores), func(a int) bool { return fits(a) && JointArmDropPQ(a, polPresets()) })
+	if arm < 0 || scores[arm] < polProbeFloor {
+		return -1
+	}
+	return arm
+}
+
+func (o *onlinePolicy) smallHelloBlocked(ctx string, steps []PolicyStep, nowMs int64) bool {
+	if smallHelloFailed(steps) {
+		return true
+	}
+	failedAt, ok := o.smallFailed[ctx]
+	return ok && nowMs-failedAt < smallHelloCooldown.Milliseconds()
+}
+
+func (o *onlinePolicy) probeArmLocked(ctx string, scores []float64, fits func(int) bool, steps []PolicyStep, nowMs int64) int {
+	if o.smallHelloBlocked(ctx, steps, nowMs) {
+		return -1
+	}
+	return probeArm(scores, fits, steps)
 }
 
 func (o *onlinePolicy) nowMs() int64 { return o.now().UnixMilli() }
 
+func diedAfter(deaths []PolicyStep, last PolicyStep) bool {
+	presets := polPresets()
+	for _, d := range deaths {
+		if sameLevers(d.Arm, last.Arm, presets) && d.AtMs+d.Measure.LiveFor.Milliseconds() >= last.AtMs {
+			return true
+		}
+	}
+	return false
+}
+
+func movedOffView(steps, deaths []PolicyStep, arm int, nowMs int64) ([]PolicyStep, []PolicyStep) {
+	if arm < 0 {
+		return steps, deaths
+	}
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i].Arm != arm || steps[i].Outcome != DialAlive {
+			continue
+		}
+		view := append([]PolicyStep(nil), steps...)
+		view[i].Outcome = DialLiveDead
+		view[i].Measure.LiveFor = time.Duration(nowMs-view[i].AtMs) * time.Millisecond
+		return view, rememberDeath(deaths, view[i], nowMs)
+	}
+	return steps, rememberDeath(deaths, PolicyStep{Arm: arm, Outcome: DialLiveDead, AtMs: nowMs}, nowMs)
+}
+
 func (o *onlinePolicy) Select(ctx string, arms int, fits func(int) bool) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.selectLocked(ctx, o.dials[ctx], o.deaths[ctx], arms, fits)
+}
+
+func (o *onlinePolicy) SelectMovedOff(ctx string, arms int, fits func(int) bool, arm int) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	steps, deaths := movedOffView(o.dials[ctx], o.deaths[ctx], arm, o.nowMs())
+	return o.selectLocked(ctx, steps, deaths, arms, fits)
+}
+
+const policySearchBudget = 8
+
+func (o *onlinePolicy) SearchStalled(ctx string) (bool, int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	steps := o.dials[ctx]
+	fails := 0
+	for i := len(steps) - 1; i >= 0 && steps[i].Outcome != DialAlive; i-- {
+		fails++
+	}
+	return fails >= policySearchBudget, fails
+}
+
+func (o *onlinePolicy) selectLocked(ctx string, steps, deaths []PolicyStep, arms int, fits func(int) bool) int {
 	if arms < 1 {
 		return 0
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if steps := o.dials[ctx]; len(steps) > 0 {
-		if last := steps[len(steps)-1]; last.Outcome == DialAlive && last.Arm < arms && fits(last.Arm) {
+	if len(steps) > 0 {
+		if last := steps[len(steps)-1]; last.Outcome == DialAlive && last.Arm < arms && fits(last.Arm) && !diedAfter(deaths, last) {
 			return last.Arm
 		}
 	}
-	scores := o.verdictLocked(ctx, o.nowMs(), arms).mixed
+	nowMs := o.nowMs()
+	scores := o.verdictOf(ctx, steps, deaths, nowMs, arms).mixed
 	utility := leverUtility(scores)
 	best := bestFittingArm(utility, fits)
 	if best >= 0 && scores[best] < polAliveBar {
-		steps := o.dials[ctx]
-		if preset, held := heldPreset(steps, o.nowMs()); held {
+		if preset, held := heldPreset(steps, nowMs); held {
 			if kept := bestFittingArm(utility, withPreset(fits, preset)); kept >= 0 {
 				best, fits = kept, withPreset(fits, preset)
 			}
 		}
-		if probe := probeArm(scores, fits, steps); probe >= 0 {
+		if probe := o.probeArmLocked(ctx, scores, fits, steps, nowMs); probe >= 0 {
 			return probe
 		}
 		return best
@@ -309,17 +433,32 @@ func (o *onlinePolicy) Select(ctx string, arms int, fits func(int) bool) int {
 	if best < 0 {
 		return best
 	}
-	return o.fasterLocked(ctx, utility, fits, best)
+	return o.fasterLocked(ctx, steps, utility, fits, best)
 }
 
-func (o *onlinePolicy) fasterLocked(ctx string, utility []float64, fits func(int) bool, best int) int {
+func helloFailedRecently(steps []PolicyStep, arm, presets int) bool {
+	hello := JointArmHello(arm, presets)
+	for i := len(steps) - 1; i >= 0; i-- {
+		if JointArmHello(steps[i].Arm, presets) != hello {
+			continue
+		}
+		return steps[i].Outcome == DialHandshakeDead
+	}
+	return false
+}
+
+func (o *onlinePolicy) fasterLocked(ctx string, steps []PolicyStep, utility []float64, fits func(int) bool, best int) int {
 	presets := polPresets()
 	preset, _ := JointArmParts(best, presets)
+	dropPQ := JointArmDropPQ(best, presets)
 	speed := o.speed[ctx]
 	var candidates []int
 	total, norm, measured := 0, 0.0, 0
 	for a := range utility {
-		if p, _ := JointArmParts(a, presets); p != preset || !fits(a) || utility[a] < utility[best]-polLeverCost {
+		if p, _ := JointArmParts(a, presets); p != preset || JointArmDropPQ(a, presets) != dropPQ || !sameLevers(a, best, presets) || !fits(a) || utility[a] < utility[best]-polLeverCost {
+			continue
+		}
+		if a != best && helloFailedRecently(steps, a, presets) {
 			continue
 		}
 		candidates = append(candidates, a)
@@ -368,9 +507,22 @@ func (o *onlinePolicy) NoteDial(ctx string, arm int, note DialNote) uint64 {
 	if note.Alive {
 		outcome = DialAlive
 	}
-	step := PolicyStep{Arm: arm, Outcome: outcome, Wire: note.Wire, AtMs: o.nowMs(), Slow: note.Slow, Measure: note.Measure, id: o.nextID}
+	nowMs := o.nowMs()
+	step := PolicyStep{Arm: arm, Outcome: outcome, Wire: note.Wire, AtMs: nowMs, Slow: note.Slow, Measure: note.Measure, id: o.nextID}
 	o.dials[ctx] = polWindow(append(o.dials[ctx], step), polBlock)
+	if JointArmDropPQ(arm, polPresets()) {
+		if note.Alive {
+			delete(o.smallFailed, ctx)
+		} else {
+			o.smallFailed[ctx] = nowMs
+		}
+	}
 	if note.Alive {
+		refs := append(o.liveDials[ctx], liveDialRef{id: o.nextID, arm: arm, atMs: nowMs})
+		if len(refs) > polLiveDialLimit {
+			refs = refs[len(refs)-polLiveDialLimit:]
+		}
+		o.liveDials[ctx] = refs
 		speed := o.speed[ctx]
 		if len(speed) != polArms {
 			speed = make([]armSpeed, polArms)
@@ -391,18 +543,63 @@ func (o *onlinePolicy) NoteDial(ctx string, arm int, note DialNote) uint64 {
 func (o *onlinePolicy) NoteLiveDeath(ctx string, id uint64, down int64, lived time.Duration, tail []WirePacket) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	steps := o.dials[ctx]
-	for i := range steps {
-		if steps[i].id != id || steps[i].Outcome != DialAlive {
-			continue
+	refs := o.liveDials[ctx]
+	refIdx := -1
+	for i := len(refs) - 1; i >= 0; i-- {
+		if refs[i].id == id {
+			refIdx = i
+			break
 		}
-		steps[i].Outcome = DialLiveDead
-		steps[i].Measure.LiveDown, steps[i].Measure.LiveFor, steps[i].Measure.Tail = down, lived, tail
-		o.deaths[ctx] = rememberDeath(o.deaths[ctx], steps[i], o.nowMs())
-		o.rev++
-		o.trainLocked(ctx)
+	}
+	if refIdx >= 0 && refs[refIdx].dead {
 		return
 	}
+	steps := o.dials[ctx]
+	stepIdx := -1
+	for i := range steps {
+		if steps[i].id == id {
+			stepIdx = i
+			break
+		}
+	}
+	if stepIdx >= 0 && steps[stepIdx].Outcome != DialAlive {
+		return
+	}
+	if stepIdx < 0 && refIdx < 0 {
+		return
+	}
+	nowMs := o.nowMs()
+	var arm int
+	var atMs int64
+	if stepIdx >= 0 {
+		arm, atMs = steps[stepIdx].Arm, steps[stepIdx].AtMs
+	} else {
+		arm, atMs = refs[refIdx].arm, refs[refIdx].atMs
+	}
+	if lived <= 0 && nowMs > atMs {
+		lived = time.Duration(nowMs-atMs) * time.Millisecond
+	}
+	o.checkLocked(ctx, arm, false)
+	if refIdx >= 0 {
+		refs[refIdx].dead = true
+	}
+	var deadStep PolicyStep
+	if stepIdx >= 0 {
+		steps[stepIdx].Outcome = DialLiveDead
+		steps[stepIdx].Measure.LiveDown, steps[stepIdx].Measure.LiveFor, steps[stepIdx].Measure.Tail = down, lived, tail
+		deadStep = steps[stepIdx]
+	} else {
+		deadStep = PolicyStep{
+			Arm:     arm,
+			Outcome: DialLiveDead,
+			AtMs:    atMs,
+			Measure: DialMeasure{LiveDown: down, LiveFor: lived, Tail: tail},
+			id:      id,
+		}
+	}
+	o.deaths[ctx] = rememberDeath(o.deaths[ctx], deadStep, nowMs)
+	o.rev++
+	o.trainLocked(ctx)
 }
 
 type BlockPattern struct {
@@ -532,15 +729,31 @@ func SetPolicyTrainer(python, script string) {
 	stdlog.Printf("[POLICY] fine-tuning in PyTorch: %s %s", python, script)
 }
 
-func (h *HandshakeStrategy) SelectJointOnline(ctx string, presets int, fragmented, migrate bool) (arm int, ok bool) {
+func (h *HandshakeStrategy) SelectJointOnline(ctx string, presets int, fragmented, migrate, holdable bool, movedOff int) (arm int, ok bool) {
 	if !policyJointUsable(presets) {
 		return 0, false
 	}
-	fits := jointArmFits(fragmented)
-	if !migrate {
-		fits = func(a int) bool { return jointArmFits(fragmented)(a) && !JointArmMigrates(a, presets) }
+	base := jointArmFits(fragmented)
+	fits := func(a int) bool {
+		return base(a) && (migrate || !JointArmMigrates(a, presets)) && (holdable || !JointArmHolds(a, presets))
 	}
-	return sharedOnlinePolicy().Select(ctx, JointArmCount(presets), fits), true
+	return sharedOnlinePolicy().SelectMovedOff(ctx, JointArmCount(presets), fits, movedOff), true
+}
+
+func (h *HandshakeStrategy) SelectJointOnlineHeld(ctx string, presets int, fragmented, migrate, holdable bool, movedOff, preset int, dropPQ bool) (arm int, ok bool) {
+	if !policyJointUsable(presets) {
+		return 0, false
+	}
+	base := jointArmFits(fragmented)
+	fits := func(a int) bool {
+		return base(a) && (migrate || !JointArmMigrates(a, presets)) && (holdable || !JointArmHolds(a, presets)) &&
+			JointArmMatchesFingerprint(a, presets, preset, dropPQ)
+	}
+	picked := sharedOnlinePolicy().SelectMovedOff(ctx, JointArmCount(presets), fits, movedOff)
+	if picked < 0 {
+		return 0, false
+	}
+	return picked, true
 }
 
 func (h *HandshakeStrategy) NoteJointOnline(ctx string, arm int, note DialNote) uint64 {
@@ -583,11 +796,83 @@ func (h *HandshakeStrategy) JointPredict(ctx string, arm int) float64 {
 	return o.verdictLocked(ctx, o.nowMs(), polArms).mixed[arm]
 }
 
+func (h *HandshakeStrategy) JointScores(ctx string) []float64 {
+	o := sharedOnlinePolicy()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	mixed := o.verdictLocked(ctx, o.nowMs(), polArms).mixed
+	out := make([]float64, len(mixed))
+	copy(out, mixed)
+	return out
+}
+
+func (h *HandshakeStrategy) JointSearchStalled(ctx string) (bool, int) {
+	return sharedOnlinePolicy().SearchStalled(ctx)
+}
+
+func (o *onlinePolicy) lastAliveLocked(ctx string, arms int, fits func(int) bool) (int, bool) {
+	steps := o.dials[ctx]
+	if len(steps) == 0 {
+		return 0, false
+	}
+	last := steps[len(steps)-1]
+	if last.Outcome == DialAlive && last.Arm >= 0 && last.Arm < arms && fits(last.Arm) && !diedAfter(o.deaths[ctx], last) {
+		return last.Arm, true
+	}
+	return 0, false
+}
+
+func (o *onlinePolicy) seedHelloFrom(ctx, baseCtx string, presets int, fits func(int) bool) (int, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	arms := JointArmCount(presets)
+	if _, ok := o.lastAliveLocked(ctx, arms, fits); ok {
+		return 0, false
+	}
+	baseArm, ok := o.lastAliveLocked(baseCtx, arms, fits)
+	if !ok {
+		return 0, false
+	}
+	preset, budget := JointArmParts(baseArm, presets)
+	arm, ok := JointArmFor(preset, budget, JointArmDropPQ(baseArm, presets), presets)
+	if !ok || !fits(arm) || helloFailedRecently(o.dials[ctx], arm, presets) {
+		return 0, false
+	}
+	return arm, true
+}
+
+func (h *HandshakeStrategy) JointLastAlive(ctx string, presets int, fragmented bool) (int, bool) {
+	if !policyJointUsable(presets) {
+		return 0, false
+	}
+	o := sharedOnlinePolicy()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.lastAliveLocked(ctx, JointArmCount(presets), jointArmFits(fragmented))
+}
+
+func (h *HandshakeStrategy) JointSeedHello(ctx, baseCtx string, presets int, fragmented bool) (int, bool) {
+	if !policyJointUsable(presets) {
+		return 0, false
+	}
+	return sharedOnlinePolicy().seedHelloFrom(ctx, baseCtx, presets, jointArmFits(fragmented))
+}
+
 func (h *HandshakeStrategy) JointAnyAlive(ctx string, presets int, fragmented bool) bool {
 	if !policyJointUsable(presets) {
 		return true
 	}
 	return sharedOnlinePolicy().anyAlive(ctx, JointArmCount(presets), jointArmFits(fragmented))
+}
+
+func (h *HandshakeStrategy) JointAnyAliveHeld(ctx string, presets int, fragmented bool, preset int, dropPQ bool) bool {
+	if !policyJointUsable(presets) {
+		return true
+	}
+	base := jointArmFits(fragmented)
+	return sharedOnlinePolicy().anyAlive(ctx, JointArmCount(presets), func(a int) bool {
+		return base(a) && JointArmMatchesFingerprint(a, presets, preset, dropPQ)
+	})
 }
 
 func (h *HandshakeStrategy) JointAliveArms(ctx string, presets int, fragmented bool) int {

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -12,17 +13,18 @@ import (
 type Symptom string
 
 const (
-	SymptomOK            Symptom = "ok"
-	SymptomLocal         Symptom = "local"
-	SymptomError         Symptom = "error"
-	SymptomTCPSilent     Symptom = "tcp_silent"
-	SymptomTCPReset      Symptom = "tcp_reset"
-	SymptomHelloReset    Symptom = "hello_reset"
-	SymptomHelloSilent   Symptom = "hello_silent"
-	SymptomHelloRejected Symptom = "hello_rejected"
-	SymptomLiveReset     Symptom = "live_reset"
-	SymptomStallVolume   Symptom = "stall_volume"
-	SymptomStall         Symptom = "stall"
+	SymptomOK              Symptom = "ok"
+	SymptomLocal           Symptom = "local"
+	SymptomError           Symptom = "error"
+	SymptomTCPSilent       Symptom = "tcp_silent"
+	SymptomTCPReset        Symptom = "tcp_reset"
+	SymptomHelloReset      Symptom = "hello_reset"
+	SymptomHelloSilent     Symptom = "hello_silent"
+	SymptomHelloRejected   Symptom = "hello_rejected"
+	SymptomLiveReset       Symptom = "live_reset"
+	SymptomStallVolume     Symptom = "stall_volume"
+	SymptomStallUnanswered Symptom = "stall_unanswered"
+	SymptomStall           Symptom = "stall"
 )
 
 const (
@@ -114,12 +116,13 @@ func helloSymptom(result HandshakeResult, err error) Symptom {
 }
 
 type LiveEnd struct {
-	Dur       time.Duration
-	Moved     int64
-	Down      int64
-	Reset     bool
-	Stalled   bool
-	MidRecord bool
+	Dur        time.Duration
+	Moved      int64
+	Down       int64
+	Reset      bool
+	Stalled    bool
+	MidRecord  bool
+	Unanswered bool
 }
 
 func (e LiveEnd) Symptom() Symptom {
@@ -128,6 +131,8 @@ func (e LiveEnd) Symptom() Symptom {
 		return SymptomLiveReset
 	case e.Stalled && e.MidRecord && inVolumeWindow(e.Down):
 		return SymptomStallVolume
+	case e.Stalled && (e.Unanswered || e.MidRecord):
+		return SymptomStallUnanswered
 	case e.Stalled:
 		return SymptomStall
 	default:
@@ -136,15 +141,56 @@ func (e LiveEnd) Symptom() Symptom {
 }
 
 func NoteStall(c net.Conn) {
+	if l := liveConnOf(c); l != nil {
+		l.stalled.Store(true)
+	}
+}
+
+func NoteUnanswered(c net.Conn) bool {
+	l := liveConnOf(c)
+	if l == nil {
+		return false
+	}
+	l.unanswered.Store(true)
+	l.stalled.Store(true)
+	return true
+}
+
+type movedOffKey struct{}
+
+func WithMovedOff(ctx context.Context, c net.Conn) context.Context {
+	if c == nil {
+		return ctx
+	}
+	arm, ok := ArmOf(c)
+	if !ok {
+		arm = -1
+	}
+	return context.WithValue(ctx, movedOffKey{}, arm)
+}
+
+func MovedOff(ctx context.Context) bool {
+	_, moved := ctx.Value(movedOffKey{}).(int)
+	return moved
+}
+
+func MovedOffArm(ctx context.Context) int {
+	if arm, ok := ctx.Value(movedOffKey{}).(int); ok {
+		return arm
+	}
+	return -1
+}
+
+func liveConnOf(c net.Conn) *livenessConn {
 	for c != nil {
 		if l, ok := c.(*livenessConn); ok {
-			l.stalled.Store(true)
-			return
+			return l
 		}
 		nc, ok := c.(interface{ NetConn() net.Conn })
 		if !ok {
-			return
+			return nil
 		}
 		c = nc.NetConn()
 	}
+	return nil
 }

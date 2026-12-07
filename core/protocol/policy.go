@@ -32,7 +32,12 @@ const (
 	polPacketFeat   = polGRUCells * polPacketHidden
 )
 
+const polTimeAware = true
+
 func polClock(ms int64) [polClockDims]float64 {
+	if !polTimeAware {
+		return [polClockDims]float64{}
+	}
 	at := time.UnixMilli(ms).UTC()
 	sinceMidnight := at.Sub(at.Truncate(polDay))
 	day := float64(sinceMidnight) / float64(polDay)
@@ -244,8 +249,12 @@ func armRecency(steps []PolicyStep, arm, presets int) []float64 {
 		s := steps[len(steps)-d]
 		hardFail := s.Outcome == DialLiveDead || (s.Outcome == DialHandshakeDead && s.Wire.Blocked())
 		weakFail := s.Outcome == DialHandshakeDead && !s.Wire.Blocked()
+		sameArm := s.Arm == arm
+		if s.Outcome != DialLiveDead {
+			sameArm = JointArmHello(s.Arm, presets) == JointArmHello(arm, presets)
+		}
 		switch {
-		case s.Arm == arm:
+		case sameArm:
 			if hardFail {
 				hard += decay
 			}
@@ -271,7 +280,8 @@ func armRecency(steps []PolicyStep, arm, presets int) []float64 {
 func failIntensity(sum float64) float64 { return math.Min(sum/deadArmWeakFails, 1) }
 
 func sameLevers(a, b, presets int) bool {
-	return JointArmMigrates(a, presets) == JointArmMigrates(b, presets) && JointArmShaped(a, presets) == JointArmShaped(b, presets)
+	return JointArmMigrates(a, presets) == JointArmMigrates(b, presets) && JointArmShaped(a, presets) == JointArmShaped(b, presets) &&
+		JointArmHolds(a, presets) == JointArmHolds(b, presets)
 }
 
 func sharesFailure(s PolicyStep, arm, preset, budget, presets int) bool {

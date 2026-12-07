@@ -69,6 +69,34 @@ import sys
 #   pass it (marginal conformal p-values, Bates, Candes, Lei, Romano & Sesia, Ann. Statist. 2023, arxiv 2104.08279), and
 #   a failed dial past it is a block pattern the net never trained on.
 
+def select_torch_device(torch):
+    want = os.environ.get('WHISPERA_POLICY_DEVICE', 'auto').strip().lower()
+    if want == 'cpu':
+        return torch.device('cpu')
+    if want in ('auto', 'cuda', 'rocm', 'gpu') and torch.cuda.is_available():
+        return torch.device('cuda')
+    if want in ('auto', 'dml', 'directml'):
+        try:
+            import torch_directml
+            return torch_directml.device()
+        except ImportError:
+            pass
+    if want in ('auto', 'mps') and getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
+
+
+def select_fit_dtype(torch, device):
+    want = os.environ.get('WHISPERA_POLICY_DTYPE', '').strip().lower()
+    if want == 'float64':
+        return torch.float64
+    if want == 'float32':
+        return torch.float32
+    if device.type != 'cpu':
+        return torch.float32
+    return torch.float64
+
+
 def torch_net(torch, cfg):
     nn = torch.nn
     E, heads, H = cfg['embd'], cfg['heads'], cfg['hidden_scale'] * cfg['embd']
@@ -136,10 +164,11 @@ def torch_net(torch, cfg):
             with torch.no_grad():
                 for name in self.names:
                     if name in mats:
-                        self.P(name).copy_(torch.tensor(mats[name]))
+                        p = self.P(name)
+                        p.copy_(torch.tensor(mats[name], dtype=p.dtype, device=p.device))
 
         def mats(self):
-            return {name: self.P(name).detach().tolist() for name in self.names}
+            return {name: self.P(name).detach().cpu().to(torch.float64).tolist() for name in self.names}
 
         def norm(self, x):
             return x / torch.sqrt((x * x).mean(-1, keepdim=True) + cfg['norm_eps'])
@@ -152,7 +181,7 @@ def torch_net(torch, cfg):
                         weights['%s_l%d%s' % (theirs, l, suffix)] = self.P('%s.%d.%s.%s' % (prefix, l, d, ours))
                     for ours, theirs in (('bih', 'bias_ih'), ('bhh', 'bias_hh')):
                         weights['%s_l%d%s' % (theirs, l, suffix)] = self.P('%s.%d.%s.%s' % (prefix, l, d, ours))[0]
-            packed = nn.utils.rnn.pack_padded_sequence(x, lens, batch_first=True, enforce_sorted=False)
+            packed = nn.utils.rnn.pack_padded_sequence(x, lens.cpu(), batch_first=True, enforce_sorted=False)
             out, h = functional_call(grus[prefix], weights, (packed,))
             out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=x.shape[1])
             return h.permute(1, 0, 2).reshape(x.shape[0], -1), out
@@ -165,13 +194,13 @@ def torch_net(torch, cfg):
             size = (seqs[..., 1] * buckets).long().clamp(max=buckets - 1)
             token = seqs[..., 0].long() * buckets + size
             loss = nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), token.reshape(-1), reduction='none')
-            weight = (torch.arange(seqs.shape[1]).unsqueeze(0) < lens.unsqueeze(1)).reshape(-1).to(loss.dtype)
+            weight = (torch.arange(seqs.shape[1], device=seqs.device).unsqueeze(0) < lens.unsqueeze(1)).reshape(-1).to(loss.dtype)
             return (loss * weight).sum() / weight.sum().clamp(min=1)
 
         def own_outcome(self, pool, tok, pk):
             has = pool.pkt[tok] > 0
             if not has.any():
-                return torch.zeros(())
+                return pk.new_zeros(())
             y = pool.outcome[tok][has]
             logits = pk[has] @ self.P('aux.w').T + self.P('aux.b')[0]
             per = nn.functional.cross_entropy(logits, y, reduction='none')
@@ -194,7 +223,7 @@ def torch_net(torch, cfg):
 
         def drop_modalities(self, pk, tail, meas, chain):
             def kept(like):
-                return torch.rand(like.shape[:2]) >= self.moddrop
+                return torch.rand(like.shape[:2], device=like.device) >= self.moddrop
             keep_pk, keep_tail, keep_chain, keep_query = kept(pk), kept(tail), kept(meas), kept(chain)
             missing = meas.new_tensor(cfg['chain_missing'])
             at = cfg['chain_at']
@@ -205,8 +234,9 @@ def torch_net(torch, cfg):
 
         def forward(self, pool, tok, bos, tok_gap, tgt, qgap):
             B, T = tok.shape
-            self.rec = torch.zeros(())
-            self.aux = torch.zeros(())
+            zero = self.P('check_bias').new_zeros(())
+            self.rec = zero
+            self.aux = zero
             pk = self.packets(pool, pool.pkt[tok], restore=True)
             tail = self.packets(pool, pool.tail[tok])
             if self.training and self.aux_weight > 0:
@@ -224,7 +254,7 @@ def torch_net(torch, cfg):
             emb = torch.where(bos.unsqueeze(-1), self.P('bos_in')[0].expand_as(emb), emb)
             x = self.norm(self.drop(emb + self.P('wpe')[:T]))
             hd = E // heads
-            causal = torch.ones(T, T, dtype=torch.bool).tril()
+            causal = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
             for l in range(cfg['layers']):
                 h = self.norm(x)
                 q, k, v = ((h @ self.P('%d.%s' % (l, n)).T).view(B, T, heads, hd).transpose(1, 2) for n in ('wq', 'wk', 'wv'))
@@ -235,7 +265,7 @@ def torch_net(torch, cfg):
             x = self.norm(x)
             query = x + qgap.unsqueeze(-1) * self.P('gap_query')[:, 0] + pool.clock[tgt] @ self.P('clock_query').T + chain @ self.P('chain_query').T
             base = (query * arms[pool.arm[tgt]]).sum(-1)
-            hazard = pool.recent[tgt] @ torch.logaddexp(self.P('recent')[0], torch.zeros(()))
+            hazard = pool.recent[tgt] @ torch.logaddexp(self.P('recent')[0], zero)
             return nn.functional.logsigmoid(base) - hazard, query @ self.P('check')[0] + self.P('check_bias')[0, 0]
 
     return PolicyNet()
@@ -247,12 +277,16 @@ class PacketTable:
     def __init__(self, torch, rows, cfg):
         rows = rows or [[]]
         width = max([len(r or []) for r in rows] + [1])
-        self.seq = torch.zeros(len(rows), width, cfg['packet_dims'])
-        self.len = torch.zeros(len(rows), dtype=torch.long)
+        dev = torch.get_default_device()
+        dtype = torch.get_default_dtype()
+        seq = torch.zeros(len(rows), width, cfg['packet_dims'], dtype=dtype, device='cpu')
+        lens = torch.zeros(len(rows), dtype=torch.long, device='cpu')
         for i, r in enumerate(rows):
             if r:
-                self.seq[i, :len(r)] = torch.tensor(r)
-                self.len[i] = len(r)
+                seq[i, :len(r)] = torch.tensor(r, dtype=dtype, device='cpu')
+                lens[i] = len(r)
+        self.seq = seq.to(dev)
+        self.len = lens.to(dev)
 
 
 class TorchPool:
@@ -518,15 +552,20 @@ def torch_fit(torch, cfg, fit, log, table):
                 best, best_step, best_loss = net.mats(), step, current
             log('step %d: train %.5f, validation %.5f, best %.5f at step %d' % (step, loss.item(), current, best_loss, best_step))
     net.load(best)
-    test = TorchPool(torch, fit['test'], cfg, table)
+    val_out = torch_mean_loss(torch, net, val, block)
+    synth_val_out = torch_mean_loss(torch, net, synth_val, block)
+    torch.set_default_device('cpu')
+    torch.set_default_dtype(torch.float64)
+    cpu_table = PacketTable(torch, fit.get('_packets'), cfg)
+    test = TorchPool(torch, fit['test'], cfg, cpu_table)
     anchor_loss = {}
     for lam in fit['anchors']:
         anchor_loss[repr(lam)] = torch_replay(torch, cfg, best, test, lam, fit['online_every'])
         log('online replay with anchor %g: %.5f' % (lam, anchor_loss[repr(lam)]))
     report = {
         'best_step': best_step,
-        'val_loss': torch_mean_loss(torch, net, val, block),
-        'synthetic_val_loss': torch_mean_loss(torch, net, synth_val, block),
+        'val_loss': val_out,
+        'synthetic_val_loss': synth_val_out,
         'anchor_loss': anchor_loss,
     }
     return net, report
@@ -566,14 +605,31 @@ def torch_serve():
                 checks = []
                 reply = {'params': net.mats(), 'probe': torch_conditional(torch, net, pool, cfg['block'], checks=checks), 'check': checks}
             elif op == 'fit':
+                dev = select_torch_device(torch)
+                if dev.type == 'cuda' and getattr(torch.version, 'hip', None):
+                    torch.backends.cudnn.enabled = False
+                fit_dtype = select_fit_dtype(torch, dev)
                 torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
+                torch.set_default_device(dev)
+                torch.set_default_dtype(fit_dtype)
+                dev_name = torch.cuda.get_device_name(0) if dev.type == 'cuda' else str(dev)
+                log('device: %s (%s)' % (dev_name, str(fit_dtype).replace('torch.', '')))
                 cfg = req['config']
+                req['fit']['_packets'] = req.get('packets')
                 table = PacketTable(torch, req.get('packets'), cfg)
                 net, report = torch_fit(torch, cfg, req['fit'], log, table)
-                probe = TorchPool(torch, req['docs'], cfg, table)
+                params = net.mats()
+                torch.set_default_device('cpu')
+                torch.set_default_dtype(torch.float64)
+                verify_net = torch_net(torch, cfg)
+                verify_net.load(params)
+                verify_table = PacketTable(torch, req.get('packets'), cfg)
+                probe = TorchPool(torch, req['docs'], cfg, verify_table)
                 checks = []
-                reply = {'params': net.mats(), 'probe': torch_conditional(torch, net, probe, cfg['block'], checks=checks), 'check': checks, 'fit': report}
+                reply = {'params': params, 'probe': torch_conditional(torch, verify_net, probe, cfg['block'], checks=checks), 'check': checks, 'fit': report}
             elif op == 'novelty':
+                torch.set_default_device('cpu')
+                torch.set_default_dtype(torch.float64)
                 cfg = req['config']
                 net = torch_net(torch, cfg)
                 net.load(req['live'])
@@ -589,7 +645,7 @@ def torch_serve():
 
 if __name__ == '__main__' and sys.argv[1:2] == ['torchserve']:
     torch_serve()
-    raise SystemExit(0)
+    os._exit(0)
 
 import numpy as np
 

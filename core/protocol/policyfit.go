@@ -93,6 +93,26 @@ type FittedPolicy struct {
 	novelty polNovelty
 }
 
+const forgedResetSweepHours = 7 * 24
+
+func (f FittedPolicy) ForgedResetStuckHours(start time.Time) []int {
+	fits := func(int) bool { return true }
+	var stuck []int
+	for h := range forgedResetSweepHours {
+		at := start.Add(time.Duration(h) * time.Hour)
+		o := newOnlinePolicy()
+		o.live = f.p
+		o.now = func() time.Time { return at }
+		before := o.live.armScores(o.dials["sweep"], o.nowMs(), polArms)
+		arm := bestFittingArm(before, fits)
+		o.NoteDial("sweep", arm, DialNote{Wire: WireForgedReset})
+		if bestFittingArm(o.live.armScores(o.dials["sweep"], o.nowMs(), polArms), fits) == arm {
+			stuck = append(stuck, h)
+		}
+	}
+	return stuck
+}
+
 func ShippedPolicy() FittedPolicy {
 	return FittedPolicy{p: newPolParams(), anchor: polAnchor, novelty: shippedNovelty()}
 }

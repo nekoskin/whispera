@@ -219,7 +219,7 @@ func startQUICServers(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux
 		return &http3.Server{
 			Handler:     mux,
 			TLSConfig:   http3.ConfigureTLSConfig(tlsCfg.Clone()),
-			QUICConfig:  chromeLikeQUICConfig(),
+			QUICConfig:  chromeLikeQUICConfig(quicgo.Version1, quicgo.Version2),
 			ConnContext: quicConnContext,
 		}
 	}

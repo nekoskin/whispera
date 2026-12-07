@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nekoskin/whispera/common/buf"
 	"github.com/nekoskin/whispera/core/protocol/camo"
 	quicpkg "github.com/nekoskin/whispera/core/protocol/quic"
 
@@ -36,6 +37,8 @@ const handshakeTimeout = 3 * time.Second
 
 const FastRotateHandshakeTimeout = 2500 * time.Millisecond
 
+var errHandshakeTimeout = errors.New("handshake timeout")
+
 const liveResetWindow = 8 * time.Second
 
 type livenessConn struct {
@@ -45,12 +48,13 @@ type livenessConn struct {
 	onEnd       func(LiveEnd)
 	onHelloSent func()
 
-	reading   atomic.Bool
-	moved     atomic.Int64
-	down      atomic.Int64
-	stalled   atomic.Bool
-	midRecord atomic.Bool
-	records   recordCursor
+	reading    atomic.Bool
+	moved      atomic.Int64
+	down       atomic.Int64
+	stalled    atomic.Bool
+	unanswered atomic.Bool
+	midRecord  atomic.Bool
+	records    recordCursor
 
 	mu            sync.Mutex
 	establishedAt time.Time
@@ -74,16 +78,16 @@ func (c *livenessConn) reportEnd(reset bool) {
 	dur := time.Since(c.establishedAt)
 	cb := c.onEnd
 	c.mu.Unlock()
-	cb(LiveEnd{Dur: dur, Moved: c.moved.Load(), Down: c.down.Load(), Reset: reset, Stalled: c.stalled.Load(), MidRecord: c.midRecord.Load()})
+	cb(LiveEnd{Dur: dur, Moved: c.moved.Load(), Down: c.down.Load(), Reset: reset, Stalled: c.stalled.Load(), MidRecord: c.midRecord.Load(), Unanswered: c.unanswered.Load()})
 }
 
 func (c *livenessConn) watchVolume(b []byte, down int64) {
-	if down-int64(len(b)) > volumeFreezeMaxBytes {
-		return
-	}
 	c.records.feed(b)
 	inside := c.records.inside()
 	c.midRecord.Store(inside)
+	if down-int64(len(b)) > volumeFreezeMaxBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.established || c.ended || c.onEnd == nil {
@@ -195,6 +199,13 @@ const (
 
 const handshakeResetBlockThreshold = 15 * time.Millisecond
 
+func classifyHandshakeContext(ctx context.Context, err error, latency time.Duration) HandshakeResult {
+	if err != nil && ctx.Err() != nil && !errors.Is(context.Cause(ctx), errHandshakeTimeout) {
+		return HandshakeLocal
+	}
+	return classifyHandshake(err, latency)
+}
+
 func classifyHandshake(err error, latency time.Duration) HandshakeResult {
 	if err == nil {
 		return HandshakeOK
@@ -251,6 +262,7 @@ const (
 	armPQStates      = 2
 	armMigrateStates = 2
 	armShapeStates   = 2
+	armHoldStates    = 2
 )
 
 func jointBlock(presets int) int {
@@ -261,7 +273,7 @@ func jointBlock(presets int) int {
 }
 
 func JointArmCount(presets int) int {
-	return jointBlock(presets) * armPQStates * armMigrateStates * armShapeStates
+	return jointBlock(presets) * armPQStates * armMigrateStates * armShapeStates * armHoldStates
 }
 
 func jointArmBit(arm, below, states int) bool {
@@ -281,6 +293,10 @@ func JointArmMigrates(arm, presets int) bool {
 
 func JointArmShaped(arm, presets int) bool {
 	return jointArmBit(arm, jointBlock(presets)*armPQStates*armMigrateStates, armShapeStates)
+}
+
+func JointArmHolds(arm, presets int) bool {
+	return jointArmBit(arm, jointBlock(presets)*armPQStates*armMigrateStates*armShapeStates, armHoldStates)
 }
 
 func JointArmParts(arm, presets int) (preset, budget int) {
@@ -335,8 +351,38 @@ func JointArmWithPreset(arm, preset int) int {
 	return pq*block + preset*n + arm%n
 }
 
+func JointArmWithFingerprint(arm, preset int, dropPQ bool) int {
+	if twin, ok := fingerprint.NoPQDuplicateOf(preset); ok && dropPQ {
+		preset = twin
+	}
+	block := jointBlock(polPresets())
+	pq := 0
+	if dropPQ {
+		pq = 1
+	}
+	levers := arm / (block * armPQStates)
+	n := len(fragmentBudgets)
+	return (levers*armPQStates+pq)*block + preset*n + arm%n
+}
+
+func JointArmMatchesFingerprint(arm, presets, preset int, dropPQ bool) bool {
+	if twin, ok := fingerprint.NoPQDuplicateOf(preset); ok && dropPQ {
+		preset = twin
+	}
+	p, _ := JointArmParts(arm, presets)
+	return p == preset && JointArmDropPQ(arm, presets) == dropPQ
+}
+
 func jointArmFits(fragmented bool) func(int) bool {
+	presets := polPresets()
 	return func(arm int) bool {
+		preset, _ := JointArmParts(arm, presets)
+		if fingerprint.PresetRetired(preset) {
+			return false
+		}
+		if _, twin := fingerprint.NoPQDuplicateOf(preset); twin && JointArmDropPQ(arm, presets) {
+			return false
+		}
 		return fragmented || fragmentBudgets[arm%len(fragmentBudgets)] == 1
 	}
 }
@@ -416,7 +462,7 @@ func (d *clientDialer) dialRaw(ctx context.Context, network, addr string) (net.C
 	if d.cfg.OnConnected != nil {
 		d.cfg.OnConnected(rawConn.LocalAddr(), rawConn.RemoteAddr(), time.Since(start))
 	}
-	if tcpConn, ok := rawConn.(*net.TCPConn); ok {
+	if tcpConn := buf.RawTCP(rawConn); tcpConn != nil {
 		tcpConn.SetKeepAlive(true)
 		tcpConn.SetKeepAlivePeriod(time.Duration(30+mrand.Intn(61)) * time.Second)
 		tcpConn.SetNoDelay(true)
@@ -473,6 +519,7 @@ func (d *clientDialer) tlsHandshake(ctx context.Context, rawConn net.Conn, useSp
 		}
 	}
 	var spec *utls.ClientHelloSpec
+	dropPQ := (d.cfg != nil && d.cfg.DropPQ) || fingerprint.DropPQEnabled()
 	if useSpec && len(d.helloRaw) > 0 {
 		s, err := fingerprint.SpecFromRaw(d.helloRaw)
 		if err != nil {
@@ -494,17 +541,35 @@ func (d *clientDialer) tlsHandshake(ctx context.Context, rawConn net.Conn, useSp
 		if id == utls.HelloCustom {
 			id = fingerprint.PresetAt(0)
 		}
+		if older, ok := fingerprint.NoPQHello(id); ok && dropPQ && !fingerprint.HasLiveFamily(id) {
+			id, dropPQ = older, false
+		}
 		s, err := fingerprint.SpecFor(id)
 		if err != nil {
 			return nil, fmt.Errorf("whispera: fingerprint: %w", err)
 		}
+		if d.sni != "" {
+			hasSNI := false
+			for _, ext := range s.Extensions {
+				if _, ok := ext.(*utls.SNIExtension); ok {
+					hasSNI = true
+					break
+				}
+			}
+			if !hasSNI {
+				s.Extensions = append([]utls.TLSExtension{&utls.SNIExtension{ServerName: d.sni}}, s.Extensions...)
+			}
+		}
 		spec = s
 	}
-	if (d.cfg != nil && d.cfg.DropPQ) || fingerprint.DropPQEnabled() {
+	if dropPQ {
 		fingerprint.DropPQKeyShares(spec)
 	}
 	if (d.cfg != nil && d.cfg.DropECH) || fingerprint.DropECHEnabled() {
 		fingerprint.DropECH(spec)
+	}
+	if d.cfg != nil && d.cfg.PadToMSS {
+		fingerprint.PadClientHelloTo(spec, 1560)
 	}
 	if protos, ok := fingerprint.ForcedALPN(); ok {
 		fingerprint.SetALPN(spec, protos)
@@ -532,7 +597,7 @@ func (d *clientDialer) tlsHandshake(ctx context.Context, rawConn net.Conn, useSp
 	hsErr := uConn.HandshakeContext(ctx)
 	if d.cfg.OnHandshake != nil {
 		latency := time.Since(start)
-		result := classifyHandshake(hsErr, latency)
+		result := classifyHandshakeContext(ctx, hsErr, latency)
 		d.cfg.OnHandshake(result, helloSymptom(result, hsErr), latency)
 	}
 	if hsErr != nil {
@@ -546,7 +611,7 @@ func (d *clientDialer) handshakeWithin(ctx context.Context, rawConn net.Conn, us
 	if d.cfg.HandshakeTimeout > 0 {
 		timeout = d.cfg.HandshakeTimeout
 	}
-	hsCtx, cancel := context.WithTimeout(ctx, timeout)
+	hsCtx, cancel := context.WithTimeoutCause(ctx, timeout, errHandshakeTimeout)
 	defer cancel()
 	return d.tlsHandshake(hsCtx, rawConn, useSpec)
 }
@@ -606,20 +671,93 @@ func dialPerflow(ctx context.Context, d *clientDialer, sessionID []byte, token s
 	pre = append(pre, sessionID...)
 	pre = binary.BigEndian.AppendUint16(pre, uint16(len(token)))
 	pre = append(pre, token...)
-	for off := 0; off < len(pre); {
-		n := len(pre) - off
-		if n > 16 {
-			n = 8 + mrand.Intn(n-8)
-		}
-		if _, err := uConn.Write(pre[off : off+n]); err != nil {
-			uConn.Close()
-			return nil, err
-		}
-		off += n
-	}
 	d.markEstablished()
 	logTransportMode("perflow")
-	return uConn, nil
+	return newPendingConn(uConn, pre, d.cfg.OpeningRecordCap), nil
+}
+
+const pendingFlushAfter = 40 * time.Millisecond
+
+type pendingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	pending   []byte
+	recordCap int
+	flush     *time.Timer
+}
+
+func newPendingConn(c net.Conn, pending []byte, recordCap int) *pendingConn {
+	p := &pendingConn{Conn: c, pending: pending, recordCap: recordCap}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.flush = time.AfterFunc(pendingFlushAfter, func() { _ = p.Flush() })
+	return p
+}
+
+func (p *pendingConn) NetConn() net.Conn { return p.Conn }
+
+func (p *pendingConn) pendingWrites() *pendingConn { return p }
+
+func (p *pendingConn) queue(b []byte) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending == nil {
+		return false
+	}
+	p.pending = append(p.pending, b...)
+	p.flush.Reset(pendingFlushAfter)
+	return true
+}
+
+func (p *pendingConn) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending == nil {
+		return p.Conn.Write(b)
+	}
+	p.flush.Stop()
+	queued := len(p.pending)
+	data := append(p.pending, b...)
+	p.pending = nil
+	if err := p.writeCoalesced(data, queued); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func (p *pendingConn) Flush() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending == nil {
+		return nil
+	}
+	p.flush.Stop()
+	data := p.pending
+	p.pending = nil
+	return p.writeCoalesced(data, len(data))
+}
+
+func (p *pendingConn) writeCoalesced(data []byte, queued int) error {
+	for p.recordCap > 0 && queued > 0 && len(data) > p.recordCap {
+		if _, err := p.Conn.Write(data[:p.recordCap]); err != nil {
+			return err
+		}
+		data, queued = data[p.recordCap:], queued-p.recordCap
+	}
+	_, err := p.Conn.Write(data)
+	return err
+}
+
+func pendingOf(c net.Conn) *pendingConn {
+	if p, ok := c.(interface{ pendingWrites() *pendingConn }); ok {
+		return p.pendingWrites()
+	}
+	return nil
+}
+
+func QueueWrite(c net.Conn, b []byte) bool {
+	p := pendingOf(c)
+	return p != nil && p.queue(b)
 }
 
 var ErrQUICFlowsUnsupported = errors.New("whispera: the server does not carry flows over QUIC")
@@ -693,12 +831,17 @@ func dialQUIC(ctx context.Context, cfg *ClientConfig, sni string) (*quicgo.Conn,
 		return nil, err
 	}
 	pconn := packetConn.(*net.UDPConn)
+	version := quicVersionWanted()
 	if camoKey := camo.DeriveKey(cfg.SharedSecret); camoKey != nil {
-		if probe, perr := quicpkg.BuildCamoProbe(camoKey, sni); perr == nil {
+		buildProbe := quicpkg.BuildCamoProbe
+		if version == quicgo.Version2 {
+			buildProbe = quicpkg.BuildCamoProbeV2
+		}
+		if probe, perr := buildProbe(camoKey, sni); perr == nil {
 			_, _ = pconn.WriteToUDP(probe, udpAddr)
 		}
 	}
-	conn, err := quicgo.Dial(ctx, pconn, udpAddr, tlsCfg, chromeLikeQUICConfig())
+	conn, err := quicgo.Dial(ctx, pconn, udpAddr, tlsCfg, chromeLikeQUICConfig(version))
 	if err != nil {
 		pconn.Close()
 		return nil, err

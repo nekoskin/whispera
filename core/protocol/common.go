@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
-	stdlog "log"
 	mrand "math/rand"
 	"net"
 	"os"
@@ -23,13 +22,7 @@ import (
 	logger "github.com/nekoskin/whispera/common/log"
 )
 
-var loggedTransportModes sync.Map
-
-func logTransportMode(mode string) {
-	if _, seen := loggedTransportModes.LoadOrStore(mode, struct{}{}); !seen {
-		stdlog.Printf("whispera transport: %s", mode)
-	}
-}
+func logTransportMode(string) {}
 
 type UserEntry struct {
 	UserID string
@@ -122,6 +115,7 @@ func KeepAliveEnabled() bool { return os.Getenv("WHISPERA_KEEPALIVE") != "0" }
 type ConnLevers struct {
 	Migrate bool
 	Shaped  bool
+	Hold    bool
 }
 
 type leverConn struct {
@@ -131,6 +125,8 @@ type leverConn struct {
 }
 
 func (c *leverConn) NetConn() net.Conn { return NetConnOf(c.Conn) }
+
+func (c *leverConn) pendingWrites() *pendingConn { return pendingOf(c.Conn) }
 
 func LeversOf(c net.Conn) (ConnLevers, bool) {
 	switch l := c.(type) {
@@ -161,9 +157,21 @@ func NetConnOf(c net.Conn) net.Conn {
 	return nil
 }
 
-func chromeLikeQUICConfig() *quicgo.Config {
+const quicV2EnvVar = "WHISPERA_QUIC_V2"
+
+func quicVersionWanted() quicgo.Version {
+	if os.Getenv(quicV2EnvVar) == "1" {
+		return quicgo.Version2
+	}
+	return quicgo.Version1
+}
+
+func chromeLikeQUICConfig(versions ...quicgo.Version) *quicgo.Config {
+	if len(versions) == 0 {
+		versions = []quicgo.Version{quicgo.Version1}
+	}
 	return &quicgo.Config{
-		Versions:                       []quicgo.Version{quicgo.Version1},
+		Versions:                       versions,
 		MaxIdleTimeout:                 30 * time.Second,
 		HandshakeIdleTimeout:           10 * time.Second,
 		InitialStreamReceiveWindow:     6 * 1024 * 1024,

@@ -25,7 +25,8 @@ type onlinePolicySnapshot struct {
 	Patterns    []BlockPattern `json:"patterns,omitempty"`
 	LastPattern int            `json:"last_pattern,omitempty"`
 
-	Speed map[string][]armSpeed `json:"speed,omitempty"`
+	Speed       map[string][]armSpeed `json:"speed,omitempty"`
+	SmallFailed map[string]int64      `json:"small_failed,omitempty"`
 }
 
 var polFrozenOnce struct {
@@ -84,7 +85,8 @@ func (o *onlinePolicy) snapshot() onlinePolicySnapshot {
 		Patterns:    o.patterns,
 		LastPattern: o.lastPattern,
 
-		Speed: o.speed,
+		Speed:       o.speed,
+		SmallFailed: o.smallFailed,
 	}
 	if o.tuned {
 		snap.Params = map[string][][]float64{}
@@ -125,7 +127,7 @@ func (o *onlinePolicy) restore(snap onlinePolicySnapshot) {
 	}
 	o.steps = snap.Steps
 	for ctx, speed := range snap.Speed {
-		if len(speed) != JointArmCount(saved) {
+		if n := len(speed); n != JointArmCount(saved) && n != JointArmCount(saved)/armHoldStates {
 			continue
 		}
 		kept := make([]armSpeed, polArms)
@@ -135,6 +137,11 @@ func (o *onlinePolicy) restore(snap onlinePolicySnapshot) {
 			}
 		}
 		o.speed[ctx] = kept
+	}
+	for ctx, failedAt := range snap.SmallFailed {
+		if failedAt > 0 {
+			o.smallFailed[ctx] = failedAt
+		}
 	}
 	if snap.Frozen == polFrozenFingerprint() {
 		for _, p := range snap.Patterns {

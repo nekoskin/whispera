@@ -33,11 +33,13 @@ type ClientConfig struct {
 
 	DropECH          bool
 	DropPQ           bool
+	PadToMSS         bool
 	Levers           *ConnLevers
 	Arm              int
 	HelloID          utls.ClientHelloID
 	HelloRaw         []byte
 	HandshakeTimeout time.Duration
+	OpeningRecordCap int
 	OnConnected      func(local, remote net.Addr, connect time.Duration)
 	OnHelloSent      func()
 	OnHandshake      func(result HandshakeResult, symptom Symptom, latency time.Duration)

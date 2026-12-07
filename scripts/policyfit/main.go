@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
@@ -75,6 +76,8 @@ func main() {
 	novelty := flag.Bool("novelty", false, "Only fit the packet Gaussians of the shipped weights on the -trace and -stand dials, report how many held-out failed dials fall past their bars, and write the weights with them to -out; no training")
 	holdoutRegime := flag.String("holdout-regime", "", "Comma-separated stand regimes whose dials are left out of training, validation, the simulated measurements and the packet Gaussians, then checked for how many fall past the bars as a block the net never saw")
 	noveltyAlarm := flag.Float64("novelty-alarm", protocol.NoveltyFalseAlarm, "Share of failed dials under blocks the net trained on that may cross the packet distance bar; the bar is the conformal threshold over the validation dials at this level")
+	corpus := flag.String("corpus", "", "Harvested mechanism dataset (dataset.jsonl); its grounded rows set a real-world prevalence prior over the simulated mechanisms, blended into the adversary weights")
+	corpusShare := flag.Float64("corpus-share", corpusShareDefault, "Weight of the corpus prevalence prior against the self-play regret weights")
 	flag.Parse()
 	heldRegimes := map[string]bool{}
 	for _, name := range strings.Split(*holdoutRegime, ",") {
@@ -190,6 +193,22 @@ func main() {
 		weights = adversaryWeights(protocol.ShippedPolicy(), *seed+5, *evalEpisodes/4)
 		fmt.Printf("adversary mechanism weights: %s\n", mechWeightLine(weights))
 	}
+	if *corpus != "" {
+		prior, rows, err := corpusWeights(*corpus)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "policyfit: corpus %v\n", err)
+			os.Exit(1)
+		}
+		if weights == nil {
+			weights = make([]float64, simMechCount)
+			for i := range weights {
+				weights[i] = 1
+			}
+		}
+		weights = blendCorpus(weights, prior, *corpusShare)
+		fmt.Printf("corpus prior from %d rows: %s\n", rows, mechWeightLine(prior))
+		fmt.Printf("blended mechanism weights: %s\n", mechWeightLine(weights))
+	}
 	cfg := protocol.PolicyFitConfig{
 		Steps: *steps, Batch: *batch, EvalEvery: *evalEvery, Seed: *seed,
 		Synthetic:      simEpisodes(*seed+1, *synthetic, held, weights),
@@ -232,8 +251,16 @@ func main() {
 	if *candidate != "" {
 		writeWeights(*candidate, src)
 	}
+	sweepStart := time.Now().UTC().Truncate(7 * 24 * time.Hour)
+	shippedStuck := protocol.ShippedPolicy().ForgedResetStuckHours(sweepStart)
+	stuck := fitted.ForgedResetStuckHours(sweepStart)
+	fmt.Printf("behaviour: after a forged reset on its best arm the net keeps that arm in %d of %d hours of the week (shipped weights: %d)\n", len(stuck), 7*24, len(shippedStuck))
 	if !r.Better() {
 		fmt.Println("verdict: keep the current weights, the net did not beat the baselines")
+		return
+	}
+	if len(stuck) > 0 {
+		fmt.Println("verdict: keep the current weights, the net stays on an arm the wire proved blocked")
 		return
 	}
 	fmt.Println("verdict: the fitted weights beat the baselines")
@@ -551,6 +578,11 @@ func (e *simEnv) catalog() []func() mechanism {
 				return !protocol.JointArmMigrates(arm, e.presets)
 			}}
 		},
+		func() mechanism {
+			return mechanism{name: "voicetiming", live: 0.3 + 0.6*rng.Float64(), spares: func(arm int) bool {
+				return protocol.JointArmHolds(arm, e.presets)
+			}}
+		},
 	}
 }
 
@@ -618,7 +650,7 @@ func newSimEnvOne(rng *rand.Rand, startMs, endMs int64, idx int) *simEnv {
 const volumeFreeze = "volumefreeze"
 
 var simMechNames = []string{
-	"fingerprint", "bighello", "fragdetect", "statelesssni", "burstfreeze", volumeFreeze, "livereset", "throttle", "ipban", "rstrewrite", "draincut", "connlimit",
+	"fingerprint", "bighello", "fragdetect", "statelesssni", "burstfreeze", volumeFreeze, "livereset", "throttle", "ipban", "rstrewrite", "draincut", "connlimit", "voicetiming",
 }
 
 var simMechCount = len(simMechNames)
@@ -670,6 +702,99 @@ func adversaryWeights(f protocol.FittedPolicy, seed int64, episodes int) []float
 		w[i] += floor
 	}
 	return w
+}
+
+const (
+	corpusShareDefault = 0.5
+	corpusHalfLifeDays = 180.0
+	corpusDetailBonus  = 2.0
+	corpusPriorFloor   = 0.2
+)
+
+var corpusEndpointOwned = map[string]bool{"ipban": true}
+
+func corpusWeights(path string) ([]float64, int, error) {
+	index := map[string]int{}
+	for i, name := range simMechNames {
+		if corpusEndpointOwned[name] {
+			continue
+		}
+		index[name] = i
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	w := make([]float64, simMechCount)
+	now := time.Now()
+	used := 0
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var row struct {
+			Kind         string   `json:"kind"`
+			Grounded     bool     `json:"grounded"`
+			Fetched      string   `json:"fetched"`
+			FreezeBytes  int      `json:"freeze_after_bytes"`
+			Hellos       int      `json:"hellos_in_burst"`
+			Duration     float64  `json:"duration_seconds"`
+			Fingerprints []string `json:"blocked_fingerprints"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			continue
+		}
+		at, ok := index[row.Kind]
+		if !ok || !row.Grounded {
+			continue
+		}
+		recency := 1.0
+		if t, e := time.Parse("2006-01-02", row.Fetched); e == nil {
+			recency = math.Pow(0.5, now.Sub(t).Hours()/24/corpusHalfLifeDays)
+		}
+		detail := 1.0
+		if row.FreezeBytes > 0 || row.Hellos > 0 || row.Duration > 0 || len(row.Fingerprints) > 0 {
+			detail = corpusDetailBonus
+		}
+		w[at] += recency * detail
+		used++
+	}
+	return w, used, sc.Err()
+}
+
+func blendCorpus(adv, prior []float64, share float64) []float64 {
+	n := len(adv)
+	priorSum := 0.0
+	for _, v := range prior {
+		priorSum += v
+	}
+	floored := make([]float64, n)
+	flooredSum := 0.0
+	for i := range floored {
+		if priorSum > 0 {
+			floored[i] = prior[i] + corpusPriorFloor*priorSum/float64(n)
+		} else {
+			floored[i] = 1
+		}
+		flooredSum += floored[i]
+	}
+	advSum := 0.0
+	for _, v := range adv {
+		advSum += v
+	}
+	out := make([]float64, n)
+	for i := range out {
+		a := 1.0 / float64(n)
+		if advSum > 0 {
+			a = adv[i] / advSum
+		}
+		out[i] = (1-share)*a + share*floored[i]/flooredSum
+	}
+	return out
 }
 
 func (e *simEnv) regimeAt(atMs int64) regime {

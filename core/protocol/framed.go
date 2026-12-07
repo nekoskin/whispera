@@ -24,7 +24,7 @@ const (
 
 	shapePadMin     = 111
 	shapePadMax     = 1111
-	shapePadRecords = 3
+	shapePadRecords = 0
 
 	shapeChunkMin = 4096
 	shapeChunkMax = framedMaxData
@@ -125,7 +125,7 @@ func newShapeKnobs() *ShapeKnobs {
 	lo, hi := chunkDefaults()
 	k.chunkMin.Store(int32(lo))
 	k.chunkMax.Store(int32(hi))
-	openMs, openEvery := 300, openingEveryDefault
+	openMs, openEvery := 0, openingEveryDefault
 	if v := strings.TrimSpace(os.Getenv("WHISPERA_OPENING_FILL_MS")); v != "" {
 		if ms, err := strconv.Atoi(v); err == nil && ms >= 0 {
 			openMs = ms
@@ -436,9 +436,9 @@ func (c *FramedConn) fillLoop() {
 		idleMs, intervalMs, min, max := Shape.Filler()
 		openMs, openEvery, openMin, openMax := Shape.Opening()
 		if c.opening(openMs) {
-			timer.Reset(time.Duration(openEvery) * time.Millisecond)
+			timer.Reset(FillerGap(openEvery))
 		} else if intervalMs > 0 {
-			timer.Reset(time.Duration(intervalMs) * time.Millisecond)
+			timer.Reset(FillerGap(intervalMs))
 		} else {
 			return
 		}
@@ -500,6 +500,11 @@ func WriteFillerRecord(w io.Writer, pad int) error {
 	out = AppendShapePad(out, pad)
 	_, err := w.Write(out)
 	return err
+}
+
+func FillerGap(ms int) time.Duration {
+	mean := time.Duration(ms) * time.Millisecond
+	return mean/2 + time.Duration(mrand.Int63n(int64(mean)+1))
 }
 
 func FillerPad() (int, bool) {
