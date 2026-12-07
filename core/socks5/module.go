@@ -3,10 +3,12 @@ package socks5
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"io"
 	stdlog "log"
+	mrand "math/rand"
 	"net"
 	"os"
 	"runtime/debug"
@@ -44,6 +46,10 @@ type Config struct {
 	BlockFunc func(addr string, port uint16) bool
 
 	BlockTorrents bool
+
+	UDPHold       time.Duration
+	UDPHoldAlways bool
+	UDPHoldFrozen bool
 }
 
 type Module struct {
@@ -57,6 +63,8 @@ type Module struct {
 	authPass string
 	tunnelCh chan struct{}
 	resolve  *resolveCache
+
+	frozenUDP sync.Map
 }
 
 type TunnelManager interface {
@@ -91,7 +99,9 @@ func (m *Module) Start() error {
 	m.server = NewSOCKS5Server(m.config.ListenAddr, m.handleConnection)
 	if m.authUser != "" {
 		m.server.SetAuthHandler(func(u, p string) bool {
-			return u == m.authUser && p == m.authPass
+			userOK := subtle.ConstantTimeCompare([]byte(u), []byte(m.authUser)) == 1
+			passOK := subtle.ConstantTimeCompare([]byte(p), []byte(m.authPass)) == 1
+			return userOK && passOK
 		})
 	}
 	m.server.SetUDPRelayHandler(m.handleUDPRelay)
@@ -110,10 +120,9 @@ func (m *Module) Start() error {
 						stdlog.Printf("[SOCKS5] CRITICAL PANIC in Listener: %v", r)
 					}
 				}()
-				stdlog.Printf("[SOCKS5] Starting server on %s", m.config.ListenAddr)
 				if err := m.server.ListenAndServe(); err != nil {
 					if atomic.LoadInt32(&m.running) == 1 {
-						stdlog.Printf("[SOCKS5] Server error: %v. Restarting in %v...", err, backoff)
+						stdlog.Printf("[SOCKS5] server error: %v (restarting in %v)", err, backoff)
 					}
 				}
 			}()
@@ -147,9 +156,12 @@ func (m *Module) SetAuthHandler(username, password string) {
 	m.authPass = password
 }
 
-const tunnelWait = 5 * time.Second
-const tunnelRetryWait = 50 * time.Millisecond
-const torrentSniffWait = 300 * time.Millisecond
+const (
+	tunnelWait        = 5 * time.Second
+	tunnelRetryWait   = 50 * time.Millisecond
+	torrentSniffWait  = 300 * time.Millisecond
+	streamDialTimeout = 10 * time.Second
+)
 
 func (m *Module) tunnelSignal() <-chan struct{} {
 	m.mu.Lock()
@@ -171,7 +183,6 @@ func (m *Module) SetTunnel(tunnel TunnelManager) {
 		}
 	}
 	m.mu.Unlock()
-	stdlog.Printf("[SOCKS5] Tunnel set")
 }
 
 func isTorrentPort(port uint16) bool {
@@ -290,7 +301,7 @@ func (m *Module) route(clientConn net.Conn, targetAddr string, targetPort uint16
 		tcpConn.SetNoDelay(true)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), streamDialTimeout)
 	defer cancel()
 
 	proto := byte(0x06)
@@ -505,20 +516,117 @@ var udpFramePool = sync.Pool{
 	},
 }
 
+const (
+	udpUnansweredSends   = 16
+	udpMissedReplies     = 25
+	udpReplyGapSmoothing = 8
+	udpSilenceFloor      = 500 * time.Millisecond
+	udpBatchBytes        = 1200
+)
+
+type udpStream struct {
+	net.Conn
+	lastReply  atomic.Int64
+	replyGap   atomic.Int64
+	unanswered atomic.Int64
+	movedAt    atomic.Int64
+	lateReply  atomic.Bool
+
+	hold     time.Duration
+	batchMu  sync.Mutex
+	batch    []byte
+	batchErr error
+	flush    *time.Timer
+}
+
+func (s *udpStream) send(frame []byte) error {
+	if s.hold <= 0 {
+		_, err := s.Write(frame)
+		return err
+	}
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	if err := s.batchErr; err != nil {
+		return err
+	}
+	s.batch = append(s.batch, frame...)
+	if len(s.batch) >= udpBatchBytes {
+		return s.flushLocked()
+	}
+	if s.flush == nil {
+		s.flush = time.AfterFunc(time.Duration(mrand.Int63n(int64(s.hold))+1), s.flushDue)
+	}
+	return nil
+}
+
+func (s *udpStream) flushDue() {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	s.batchErr = s.flushLocked()
+}
+
+func (s *udpStream) flushLocked() error {
+	if s.flush != nil {
+		s.flush.Stop()
+		s.flush = nil
+	}
+	if len(s.batch) == 0 {
+		return nil
+	}
+	_, err := s.Write(s.batch)
+	s.batch = s.batch[:0]
+	return err
+}
+
+func (s *udpStream) replied() {
+	now := time.Now().UnixNano()
+	if last := s.lastReply.Swap(now); last != 0 {
+		gap := now - last
+		if avg := s.replyGap.Load(); avg != 0 {
+			gap = avg + (gap-avg)/udpReplyGapSmoothing
+		}
+		s.replyGap.Store(gap)
+	}
+	s.unanswered.Store(0)
+	if s.movedAt.Load() != 0 {
+		s.lateReply.Store(true)
+	}
+}
+
+func (s *udpStream) silence() time.Duration {
+	wait := time.Duration(s.replyGap.Load()) * udpMissedReplies
+	return min(max(wait, udpSilenceFloor), protocol.StreamStallSilence)
+}
+
+func (s *udpStream) sent() bool {
+	last := s.lastReply.Load()
+	if last == 0 {
+		return false
+	}
+	return s.unanswered.Add(1) >= udpUnansweredSends && time.Since(time.Unix(0, last)) >= s.silence()
+}
+
 type udpRelay struct {
 	module     *Module
 	udpConn    *net.UDPConn
 	clientAddr *net.UDPAddr
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu        sync.RWMutex
-	streams   map[targetKey]net.Conn
+	closed    bool
+	streams   map[targetKey]*udpStream
+	dialing   map[targetKey]bool
+	movedOff  map[targetKey]net.Conn
 	rtTargets map[targetKey]func()
 	lane      *quic.DatagramClient
 }
 
 func (r *udpRelay) closeAll() {
+	r.cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
 	for _, s := range r.streams {
 		s.Close()
 	}
@@ -542,41 +650,86 @@ func (r *udpRelay) switchLane(t TunnelManager, host string) {
 	r.lane = lane
 }
 
-func (r *udpRelay) openTarget(t TunnelManager, key targetKey, host string, port uint16) (net.Conn, bool, bool) {
-	if stream, ok := r.streams[key]; ok {
-		return stream, false, true
-	}
-	if _, ok := r.rtTargets[key]; ok {
-		return nil, true, true
-	}
-	if t == nil || !t.IsConnected() {
-		return nil, false, false
-	}
-
-	if r.lane != nil {
-		ch, unregister := r.lane.RegisterTarget(host, port)
-		r.rtTargets[key] = unregister
-		go pumpRTDatagramReplies(ch, r.udpConn, r.clientAddr, host, port)
-		return nil, true, true
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	stream, err := t.OpenStream(ctx, 0x11, host, port)
+func (r *udpRelay) dialTarget(t TunnelManager, key targetKey, host string, port uint16, movedOff net.Conn, packet []byte) {
+	ctx, cancel := context.WithTimeout(protocol.WithMovedOff(r.ctx, movedOff), streamDialTimeout)
+	conn, err := t.OpenStream(ctx, 0x11, host, port)
 	cancel()
 	if err != nil {
-		stdlog.Printf("[SOCKS5-UDP] DialStream %s: %v", key, err)
-		return nil, false, false
+		r.mu.Lock()
+		delete(r.dialing, key)
+		r.mu.Unlock()
+		if r.ctx.Err() == nil {
+			stdlog.Printf("[SOCKS5-UDP] DialStream %s: %v", key, err)
+		}
+		return
+	}
+
+	stream := &udpStream{Conn: conn}
+	_, wasFrozen := r.module.frozenUDP.Load(key)
+	levers, _ := protocol.LeversOf(conn)
+	if cfg := r.module.config; cfg.UDPHoldAlways || (wasFrozen && cfg.UDPHoldFrozen) || levers.Hold {
+		stream.hold = cfg.UDPHold
+	}
+
+	r.mu.Lock()
+	delete(r.dialing, key)
+	if r.closed {
+		r.mu.Unlock()
+		conn.Close()
+		return
+	}
+	if existing, ok := r.streams[key]; ok {
+		r.mu.Unlock()
+		conn.Close()
+		r.sendStream(key, existing, packet)
+		return
 	}
 	r.streams[key] = stream
+	r.mu.Unlock()
+
 	go pumpUDPStreamReplies(stream, r.udpConn, r.clientAddr, host, port, func() {
-		r.dropStream(key, stream)
+		r.retireStream(key, stream)
 	})
-	return stream, false, true
+	r.sendStream(key, stream, packet)
 }
 
-func (r *udpRelay) dropStream(key targetKey, stream net.Conn) {
+func (r *udpRelay) moveStream(key targetKey, stream *udpStream) {
+	stdlog.Printf("[SOCKS5-UDP] %s: no reply for %s over %d datagrams (replies came every %s), moving the flow to a new connection",
+		key, stream.silence(), stream.unanswered.Load(), time.Duration(stream.replyGap.Load()).Round(time.Millisecond))
+	stream.movedAt.Store(time.Now().UnixNano())
 	r.mu.Lock()
-	delete(r.streams, key)
+	if r.streams[key] == stream {
+		delete(r.streams, key)
+		r.movedOff[key] = stream.Conn
+	}
+	r.mu.Unlock()
+	r.module.frozenUDP.Store(key, struct{}{})
+	if err := stream.SetReadDeadline(time.Now().Add(protocol.StreamStallSilence)); err != nil {
+		r.retireStream(key, stream)
+	}
+}
+
+func (r *udpRelay) retireStream(key targetKey, stream *udpStream) {
+	if moved := stream.movedAt.Load(); moved != 0 {
+		silent := time.Since(time.Unix(0, moved)).Round(time.Millisecond)
+		switch {
+		case stream.lateReply.Load():
+			r.module.frozenUDP.Delete(key)
+			stdlog.Printf("[SOCKS5-UDP] %s: replies came back on the old connection after the move, so it was a hiccup, not a freeze", key)
+		case protocol.NoteUnanswered(stream.Conn):
+			stdlog.Printf("[SOCKS5-UDP] %s: the old connection stayed silent %s after the move, reported as frozen", key, silent)
+		default:
+			stdlog.Printf("[SOCKS5-UDP] %s: the old connection stayed silent %s after the move, but has no liveness watcher to report it to", key, silent)
+		}
+	}
+	r.dropStream(key, stream)
+}
+
+func (r *udpRelay) dropStream(key targetKey, stream *udpStream) {
+	r.mu.Lock()
+	if r.streams[key] == stream {
+		delete(r.streams, key)
+	}
 	r.mu.Unlock()
 	stream.Close()
 }
@@ -612,18 +765,46 @@ func (r *udpRelay) forward(host string, port uint16, payload []byte) {
 	}
 
 	r.mu.Lock()
-	r.switchLane(t, host)
-	stream, viaDatagram, ok := r.openTarget(t, key, host, port)
-	lane = r.lane
-	r.mu.Unlock()
-	if !ok {
+	if r.closed {
+		r.mu.Unlock()
 		return
 	}
-	if viaDatagram {
+	r.switchLane(t, host)
+	if stream, ok := r.streams[key]; ok {
+		r.mu.Unlock()
+		r.sendStream(key, stream, payload)
+		return
+	}
+	if _, ok := r.rtTargets[key]; ok {
+		lane = r.lane
+		r.mu.Unlock()
 		r.sendDatagram(lane, key, host, port, payload)
 		return
 	}
-	r.sendStream(key, stream, payload)
+	if t == nil || !t.IsConnected() {
+		r.mu.Unlock()
+		return
+	}
+	if r.lane != nil {
+		ch, unregister := r.lane.RegisterTarget(host, port)
+		r.rtTargets[key] = unregister
+		lane = r.lane
+		r.mu.Unlock()
+		go pumpRTDatagramReplies(ch, r.udpConn, r.clientAddr, host, port)
+		r.sendDatagram(lane, key, host, port, payload)
+		return
+	}
+	if r.dialing[key] {
+		r.mu.Unlock()
+		return
+	}
+	r.dialing[key] = true
+	movedOff := r.movedOff[key]
+	delete(r.movedOff, key)
+	r.mu.Unlock()
+
+	packet := append([]byte(nil), payload...)
+	go r.dialTarget(t, key, host, port, movedOff, packet)
 }
 
 func (r *udpRelay) sendDatagram(lane *quic.DatagramClient, key targetKey, host string, port uint16, payload []byte) {
@@ -635,26 +816,35 @@ func (r *udpRelay) sendDatagram(lane *quic.DatagramClient, key targetKey, host s
 	}
 }
 
-func (r *udpRelay) sendStream(key targetKey, stream net.Conn, payload []byte) {
+func (r *udpRelay) sendStream(key targetKey, stream *udpStream, payload []byte) {
 	bp := udpFramePool.Get().(*[]byte)
 	frame := (*bp)[:0]
 	frame = append(frame, byte(len(payload)>>8), byte(len(payload)))
 	frame = append(frame, payload...)
-	_, err := stream.Write(frame)
+	err := stream.send(frame)
 	*bp = frame
 	udpFramePool.Put(bp)
 	if err != nil {
 		r.dropStream(key, stream)
+		return
+	}
+	if stream.sent() {
+		r.moveStream(key, stream)
 	}
 }
 
 func (m *Module) handleUDPRelay(udpConn *net.UDPConn, tcpConn net.Conn) {
 	defer udpConn.Close()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &udpRelay{
 		module:    m,
 		udpConn:   udpConn,
-		streams:   make(map[targetKey]net.Conn),
+		ctx:       ctx,
+		cancel:    cancel,
+		streams:   make(map[targetKey]*udpStream),
+		dialing:   make(map[targetKey]bool),
+		movedOff:  make(map[targetKey]net.Conn),
 		rtTargets: make(map[targetKey]func()),
 	}
 	defer r.closeAll()
@@ -694,7 +884,7 @@ func pumpRTDatagramReplies(ch <-chan []byte, udpConn *net.UDPConn, clientAddr *n
 	}
 }
 
-func pumpUDPStreamReplies(stream net.Conn, udpConn *net.UDPConn, clientAddr *net.UDPAddr, dstHost string, dstPort uint16, cleanup func()) {
+func pumpUDPStreamReplies(stream *udpStream, udpConn *net.UDPConn, clientAddr *net.UDPAddr, dstHost string, dstPort uint16, cleanup func()) {
 	defer cleanup()
 	defer func() {
 		if r := recover(); r != nil {
@@ -719,6 +909,7 @@ func pumpUDPStreamReplies(stream net.Conn, udpConn *net.UDPConn, clientAddr *net
 		if _, err := io.ReadFull(stream, respBuf[:sz]); err != nil {
 			return
 		}
+		stream.replied()
 		if clientAddr != nil {
 			sendUDPReply(udpConn, clientAddr, replyHdr, respBuf[:sz])
 		}
