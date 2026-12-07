@@ -14,23 +14,36 @@ const defaultFragSize = 40
 
 const defaultMaxHelloRecords = 8
 
+const (
+	SplitModeRecord = 0
+	SplitModeTCP    = 1
+	SplitModeMixed  = 2
+)
+
+const (
+	SplitPosAuto     = 0
+	SplitPosMidSNI   = 1
+	SplitPosEarly    = 2
+	SplitPosMSSCross = 3
+	SplitPosLate     = 4
+)
+
+type HelloShape struct {
+	SplitMode int
+	SplitPos  int
+	Records   int
+	PauseMs   int
+}
+
 type Config struct {
 	EnableTLSFragmentation bool
+	TCPSplitOnly           bool
 	TLSFragmentSize        int
-
-	// Pause between fragments in ms, against an inspector that reassembles the
-	// stream. Zero keeps the split without waiting.
-	FragmentDelayMinMs int
-	FragmentDelayMaxMs int
-
-	// How many records the hello may become.
-	MaxFragments int
-
-	// Hard ceiling on hello records, whatever the per-connection budget asks for.
-	// Keeps the hello from spanning enough packets to look fragmented. Zero = no cap.
-	MaxHelloRecords int
-
-	Control func(network, address string, c syscall.RawConn) error
+	FragmentDelayMinMs     int
+	FragmentDelayMaxMs     int
+	MaxFragments           int
+	MaxHelloRecords        int
+	Control                func(network, address string, c syscall.RawConn) error
 }
 
 type fragmentPlan struct {
@@ -39,6 +52,8 @@ type fragmentPlan struct {
 	cap        int
 	delayMin   int
 	delayMax   int
+	splitMode  int
+	splitPos   int
 }
 
 type Dialer struct {
@@ -100,19 +115,45 @@ func (d *Dialer) DialTCPWithShape(ctx context.Context, network, addr string, rec
 	return &firstWriteFragConn{Conn: conn, plan: p}, nil
 }
 
+func (d *Dialer) DialTCPWithHelloShape(ctx context.Context, network, addr string, shape HelloShape) (net.Conn, error) {
+	conn, err := d.dialDirect(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if shape.Records == 1 && shape.SplitMode != SplitModeMixed {
+		return conn, nil
+	}
+	p := d.plan()
+	p.splitMode = shape.SplitMode
+	p.splitPos = shape.SplitPos
+	p.cap = 0
+	if shape.Records > 0 {
+		p.maxRecords = shape.Records
+	}
+	if shape.PauseMs >= 0 {
+		p.delayMin, p.delayMax = shape.PauseMs, shape.PauseMs
+	}
+	return &firstWriteFragConn{Conn: conn, plan: p}, nil
+}
+
 func (d *Dialer) plan() fragmentPlan {
+	mode := SplitModeRecord
+	if d.config.TCPSplitOnly {
+		mode = SplitModeTCP
+	}
 	p := fragmentPlan{
 		size:       d.config.TLSFragmentSize,
 		maxRecords: d.config.MaxFragments,
 		cap:        d.config.MaxHelloRecords,
 		delayMin:   d.config.FragmentDelayMinMs,
 		delayMax:   d.config.FragmentDelayMaxMs,
+		splitMode:  mode,
+		splitPos:   SplitPosAuto,
 	}
 	if p.size <= 0 {
 		p.size = defaultFragSize
 	}
 	if p.maxRecords <= 0 {
-		// A fixed count is itself a fingerprint; vary it per connection.
 		p.maxRecords = 4 + rand.Intn(defaultMaxHelloRecords-3)
 	}
 	return p
@@ -127,7 +168,15 @@ func (c *firstWriteFragConn) Write(b []byte) (int, error) {
 		return c.Conn.Write(b)
 	}
 	c.done = true
-	err := writeFragmentedTLSRecord(c.Conn, b, c.plan)
+	var err error
+	switch c.plan.splitMode {
+	case SplitModeTCP:
+		err = writeTCPSplitTLSRecord(c.Conn, b, c.plan)
+	case SplitModeMixed:
+		err = writeMixedSplitTLSRecord(c.Conn, b, c.plan)
+	default:
+		err = writeFragmentedTLSRecord(c.Conn, b, c.plan)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return 0, err
@@ -180,6 +229,75 @@ func sniSplitOffset(payload []byte) int {
 	return -1
 }
 
+func pickFirstSplitChunk(totalLen, sniOffset, splitPos, maxParts, mssThreshold, defaultChunk int) int {
+	if totalLen <= 1 {
+		return totalLen
+	}
+	switch splitPos {
+	case SplitPosEarly:
+		c := 2 + rand.Intn(7)
+		if c >= totalLen {
+			return 1
+		}
+		return c
+	case SplitPosMidSNI:
+		if sniOffset > 0 && sniOffset < totalLen {
+			return sniOffset
+		}
+	case SplitPosMSSCross:
+		if totalLen > mssThreshold+20 {
+			if sniOffset >= mssThreshold && sniOffset < totalLen {
+				return sniOffset
+			}
+			if sniOffset > 0 && totalLen-sniOffset >= mssThreshold {
+				return sniOffset
+			}
+			maxFirst := totalLen - mssThreshold
+			minFirst := min(40, maxFirst)
+			return minFirst + rand.Intn(maxFirst-minFirst+1)
+		}
+		if sniOffset > 0 && sniOffset < totalLen {
+			return sniOffset
+		}
+	case SplitPosLate:
+		c := totalLen - (24 + rand.Intn(48))
+		if sniOffset > c && sniOffset < totalLen-4 {
+			c = sniOffset
+		}
+		if c < 1 {
+			c = totalLen / 2
+		}
+		if c >= totalLen {
+			c = totalLen - 1
+		}
+		return c
+	default:
+		if maxParts == 2 && totalLen > mssThreshold+40 {
+			if sniOffset >= mssThreshold && sniOffset < totalLen {
+				return sniOffset
+			}
+			if sniOffset > 0 && totalLen-sniOffset >= mssThreshold {
+				return sniOffset
+			}
+			maxFirst := totalLen - mssThreshold
+			minFirst := min(40, maxFirst)
+			return minFirst + rand.Intn(maxFirst-minFirst+1)
+		}
+	}
+	return defaultChunk
+}
+
+func buildTLSRecord(contentType, majorVer, minorVer byte, body []byte) []byte {
+	record := make([]byte, 5+len(body))
+	record[0] = contentType
+	record[1] = majorVer
+	record[2] = minorVer
+	record[3] = byte(len(body) >> 8)
+	record[4] = byte(len(body))
+	copy(record[5:], body)
+	return record
+}
+
 func writeFragmentedTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) error {
 	if len(data) < 6 || data[0] != 0x16 {
 		_, err := conn.Write(data)
@@ -209,6 +327,8 @@ func writeFragmentedTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 		lo = 8
 	}
 
+	const mssRecordThreshold = 1460
+
 	split := sniSplitOffset(payload)
 	sent, count := 0, 0
 
@@ -217,23 +337,15 @@ func writeFragmentedTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 		if chunk > len(payload) {
 			chunk = len(payload)
 		}
-		// Splitting inside the server name only helps against an inspector that
-		// reads records, and it must not buy a record past the budget.
-		if split > sent && split-sent < chunk && count+1 < maxRecords {
+		if count == 0 && maxRecords > 1 && (plan.splitPos != SplitPosAuto || (maxRecords == 2 && len(payload) > mssRecordThreshold+40)) {
+			chunk = pickFirstSplitChunk(len(payload), split, plan.splitPos, maxRecords, mssRecordThreshold, chunk)
+		} else if split > sent && count+1 < maxRecords && (split-sent < chunk || count+2 == maxRecords) && split-sent < len(payload) && split-sent <= 16384 {
 			chunk = split - sent
 		}
-		// The last allowed record takes the rest; earlier this permitted
-		// maxRecords+1, so a count of one still left in two packets.
 		if count+1 >= maxRecords {
 			chunk = len(payload)
 		}
-		record := make([]byte, 5+chunk)
-		record[0] = contentType
-		record[1] = majorVer
-		record[2] = minorVer
-		record[3] = byte(chunk >> 8)
-		record[4] = byte(chunk)
-		copy(record[5:], payload[:chunk])
+		record := buildTLSRecord(contentType, majorVer, minorVer, payload[:chunk])
 		payload = payload[chunk:]
 		sent += chunk
 		count++
@@ -245,6 +357,125 @@ func writeFragmentedTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 		}
 	}
 	return nil
+}
+
+func writeTCPSplitTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) error {
+	if len(data) < 6 || data[0] != 0x16 {
+		_, err := conn.Write(data)
+		return err
+	}
+	maxSegments := plan.maxRecords
+	if maxSegments < 1 {
+		maxSegments = defaultMaxHelloRecords
+	}
+	if plan.cap > 0 && maxSegments > plan.cap {
+		maxSegments = plan.cap
+	}
+	if maxSegments <= 1 {
+		_, err := conn.Write(data)
+		return err
+	}
+
+	const mssSegmentThreshold = 1460
+
+	base := plan.size
+	if base < 8 {
+		base = 8
+	}
+	if minSize := (len(data) + maxSegments - 1) / maxSegments; base < minSize {
+		base = minSize
+	}
+	lo, hi := base/2, base+base/2
+	if lo < 8 {
+		lo = 8
+	}
+
+	split := -1
+	if s := sniSplitOffset(data[5:]); s > 0 {
+		split = 5 + s
+	}
+
+	rest := data
+	sent, count := 0, 0
+	for len(rest) > 0 {
+		chunk := lo + rand.Intn(hi-lo+1)
+		if chunk > len(rest) {
+			chunk = len(rest)
+		}
+		if count == 0 && (plan.splitPos != SplitPosAuto || (maxSegments == 2 && len(rest) > mssSegmentThreshold+40)) {
+			chunk = pickFirstSplitChunk(len(rest), split, plan.splitPos, maxSegments, mssSegmentThreshold, chunk)
+		} else if split > sent && count+1 < maxSegments && (split-sent < chunk || count+2 == maxSegments) && split-sent < len(rest) {
+			chunk = split - sent
+		}
+		if count+1 >= maxSegments {
+			chunk = len(rest)
+		}
+		if _, err := conn.Write(rest[:chunk]); err != nil {
+			return err
+		}
+		rest = rest[chunk:]
+		sent += chunk
+		count++
+		if len(rest) > 0 {
+			fragmentPause(plan.delayMin, plan.delayMax)
+		}
+	}
+	return nil
+}
+
+func writeMixedSplitTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) error {
+	if len(data) < 6 || data[0] != 0x16 {
+		_, err := conn.Write(data)
+		return err
+	}
+	contentType := data[0]
+	majorVer := data[1]
+	minorVer := data[2]
+	payload := data[5:]
+	if len(payload) < 4 {
+		_, err := conn.Write(data)
+		return err
+	}
+
+	const mssThreshold = 1460
+	split := sniSplitOffset(payload)
+	defaultCut := len(payload) / 2
+	if split > 0 && split < len(payload) {
+		defaultCut = split
+	}
+	cut := pickFirstSplitChunk(len(payload), split, plan.splitPos, 2, mssThreshold, defaultCut)
+	if cut < 1 || cut >= len(payload) {
+		cut = len(payload) / 2
+	}
+
+	rec1 := buildTLSRecord(contentType, majorVer, minorVer, payload[:cut])
+	rec2 := buildTLSRecord(contentType, majorVer, minorVer, payload[cut:])
+
+	splitFirst := len(rec1) >= len(rec2) && len(rec1) > 16
+	splitSecond := (!splitFirst || plan.maxRecords >= 3) && len(rec2) > 16
+
+	writeSplit := func(rec []byte, doSplit bool) error {
+		if !doSplit {
+			_, err := conn.Write(rec)
+			return err
+		}
+		tcpCut := min(len(rec)/2, 48)
+		if tcpCut < 3 {
+			tcpCut = len(rec) / 2
+		}
+		if _, err := conn.Write(rec[:tcpCut]); err != nil {
+			return err
+		}
+		fragmentPause(plan.delayMin, plan.delayMax)
+		_, err := conn.Write(rec[tcpCut:])
+		return err
+	}
+
+	if err := writeSplit(rec1, splitFirst); err != nil {
+		return err
+	}
+	fragmentPause(plan.delayMin, plan.delayMax)
+	return writeSplit(rec2, splitSecond)
 }
 
 func fragmentPause(minMs, maxMs int) {
