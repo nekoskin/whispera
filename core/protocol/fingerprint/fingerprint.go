@@ -24,6 +24,7 @@ var (
 	collectSpecs []*utls.ClientHelloSpec
 	collectRaw   [][]byte
 	collectSeen  = map[string]bool{}
+	liveByFamily = map[string][]byte{}
 )
 
 const maxCollect = 32
@@ -130,6 +131,34 @@ func ensurePadding(spec *utls.ClientHelloSpec) {
 	spec.Extensions = append(spec.Extensions, pad)
 }
 
+func PadClientHelloTo(spec *utls.ClientHelloSpec, targetBytes int) {
+	if targetBytes <= 0 {
+		return
+	}
+	getLen := func(unpadded int) (int, bool) {
+		if unpadded >= targetBytes {
+			return 0, false
+		}
+		return targetBytes - unpadded, true
+	}
+	for _, ext := range spec.Extensions {
+		if p, ok := ext.(*utls.UtlsPaddingExtension); ok {
+			p.GetPaddingLen = getLen
+			p.PaddingLen = 0
+			p.WillPad = false
+			return
+		}
+	}
+	pad := &utls.UtlsPaddingExtension{GetPaddingLen: getLen}
+	for i, ext := range spec.Extensions {
+		if _, ok := ext.(utls.PreSharedKeyExtension); ok {
+			spec.Extensions = slices.Insert(spec.Extensions, i, utls.TLSExtension(pad))
+			return
+		}
+	}
+	spec.Extensions = append(spec.Extensions, pad)
+}
+
 var namedFingerprints = map[string]utls.ClientHelloID{
 	"chrome":      utls.HelloChrome_Auto,
 	"chrome_120":  utls.HelloChrome_120,
@@ -187,12 +216,57 @@ func specHandshakeReady(spec *utls.ClientHelloSpec) bool {
 }
 
 func AddCollected(spec *utls.ClientHelloSpec, raw []byte) {
+	addCollected(spec, raw, true)
+}
+
+func addSeedCollected(spec *utls.ClientHelloSpec, raw []byte) {
+	addCollected(spec, raw, false)
+}
+
+func specLiveEligible(spec *utls.ClientHelloSpec) bool {
+	if spec == nil {
+		return false
+	}
+	var hasPQ, hasSNI, hasALPN bool
+	for _, ext := range spec.Extensions {
+		switch e := ext.(type) {
+		case *utls.KeyShareExtension:
+			for _, k := range e.KeyShares {
+				if isPQCurve(k.Group) {
+					hasPQ = true
+				}
+			}
+		case *utls.SNIExtension:
+			hasSNI = true
+		case *utls.ALPNExtension:
+			if len(e.AlpnProtocols) > 0 {
+				hasALPN = true
+			}
+		case utls.PreSharedKeyExtension:
+			return false
+		case *utls.SessionTicketExtension:
+			if len(e.Ticket) > 0 {
+				return false
+			}
+		}
+	}
+	return hasPQ && hasSNI && hasALPN
+}
+
+func addCollected(spec *utls.ClientHelloSpec, raw []byte, live bool) {
 	if len(raw) == 0 || !specHandshakeReady(spec) {
 		return
 	}
 	key, keyed := collectKey(raw)
+	family := ""
+	if live && specLiveEligible(spec) {
+		family = classifyBrowserFamily(raw)
+	}
 
 	collectMu.Lock()
+	if family != "" {
+		liveByFamily[family] = append([]byte(nil), raw...)
+	}
 	if keyed && collectSeen[key] {
 		collectMu.Unlock()
 		return
@@ -208,9 +282,80 @@ func AddCollected(spec *utls.ClientHelloSpec, raw []byte) {
 	}
 	collectMu.Unlock()
 
-	if added && keyed {
+	if added && keyed && live {
 		persistFingerprint(key, raw)
 	}
+}
+
+func browserFamilyOf(id utls.ClientHelloID) string {
+	switch id.Client {
+	case "Chrome", "Edge":
+		return "chromium"
+	case "Firefox":
+		return "firefox"
+	case "Safari", "iOS":
+		return "safari"
+	default:
+		return ""
+	}
+}
+
+func classifyBrowserFamily(raw []byte) string {
+	exts, ok := clientHelloExtTypes(raw)
+	if !ok {
+		return ""
+	}
+	var hasGREASE, hasALPS, hasRecordSizeLimit, hasDelegatedCreds, hasChromeOnly bool
+	for _, t := range exts {
+		switch {
+		case isGREASE(t):
+			hasGREASE = true
+		case t == 0x44cd || t == 0x4469:
+			hasALPS = true
+		case t == 0x001c:
+			hasRecordSizeLimit = true
+		case t == 0x0022:
+			hasDelegatedCreds = true
+		case t == 0xca34 || t == 0xfe0d:
+			hasChromeOnly = true
+		}
+	}
+	if !hasGREASE && (hasRecordSizeLimit || hasDelegatedCreds) {
+		return "firefox"
+	}
+	if hasGREASE && hasALPS {
+		return "chromium"
+	}
+	if hasGREASE && !hasALPS && !hasRecordSizeLimit && !hasChromeOnly {
+		return "safari"
+	}
+	return ""
+}
+
+func HasLiveFamily(id utls.ClientHelloID) bool {
+	family := browserFamilyOf(id)
+	if family == "" {
+		return false
+	}
+	collectOnce.Do(initCollect)
+	collectMu.RLock()
+	defer collectMu.RUnlock()
+	return len(liveByFamily[family]) > 0
+}
+
+func liveRawFor(id utls.ClientHelloID) ([]byte, bool) {
+	family := browserFamilyOf(id)
+	if family == "" {
+		return nil, false
+	}
+	collectOnce.Do(initCollect)
+	collectMu.RLock()
+	raw := liveByFamily[family]
+	collectMu.RUnlock()
+	if len(raw) == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), raw...), true
 }
 
 func collectKey(raw []byte) (string, bool) {
@@ -353,6 +498,11 @@ var capturedHellos = map[utls.ClientHelloID]capturedHello{
 }
 
 func SpecFor(id utls.ClientHelloID) (*utls.ClientHelloSpec, error) {
+	if raw, ok := liveRawFor(id); ok {
+		if spec, err := specFromCaptured(raw, browserFamilyOf(id) == "chromium"); err == nil {
+			return spec, nil
+		}
+	}
 	captured, ok := capturedHellos[id]
 	if !ok {
 		spec, err := utls.UTLSIdToSpec(id)
@@ -362,6 +512,10 @@ func SpecFor(id utls.ClientHelloID) (*utls.ClientHelloSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	return specFromCaptured(raw, captured.shuffle)
+}
+
+func specFromCaptured(raw []byte, shuffle bool) (*utls.ClientHelloSpec, error) {
 	spec, err := SpecFromRaw(raw)
 	if err != nil {
 		return nil, err
@@ -371,13 +525,49 @@ func SpecFor(id utls.ClientHelloID) (*utls.ClientHelloSpec, error) {
 			sni.ServerName = ""
 		}
 	}
-	if captured.shuffle {
+	if shuffle {
 		spec.Extensions = utls.ShuffleChromeTLSExtensions(spec.Extensions)
 	}
 	return spec, nil
 }
 
+var retiredPresets = map[utls.ClientHelloID]bool{
+	utls.HelloFirefox_Auto: true,
+}
+
+var noPQHellos = map[utls.ClientHelloID]utls.ClientHelloID{
+	utls.HelloChrome_Auto: utls.HelloChrome_120,
+	helloEdge156:          utls.HelloChrome_120,
+	helloFirefox153:       utls.HelloFirefox_120,
+	utls.HelloSafari_Auto: utls.HelloSafari_16_0,
+}
+
+func NoPQHello(id utls.ClientHelloID) (utls.ClientHelloID, bool) {
+	older, ok := noPQHellos[id]
+	return older, ok
+}
+
+func NoPQDuplicateOf(i int) (int, bool) {
+	if i < 0 || i >= len(presets) {
+		return 0, false
+	}
+	hello, ok := noPQHellos[presets[i]]
+	if !ok {
+		return 0, false
+	}
+	for j := range i {
+		if other, ok := noPQHellos[presets[j]]; ok && other == hello && !retiredPresets[presets[j]] {
+			return j, true
+		}
+	}
+	return 0, false
+}
+
 func PresetCount() int { return len(presets) }
+
+func PresetRetired(i int) bool {
+	return i >= 0 && i < len(presets) && retiredPresets[presets[i]]
+}
 
 func PresetIndex(id utls.ClientHelloID) (int, bool) {
 	i := slices.Index(presets, id)

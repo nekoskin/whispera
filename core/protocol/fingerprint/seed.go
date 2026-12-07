@@ -16,7 +16,8 @@ func loadSeedFingerprints() int {
 		if err != nil {
 			continue
 		}
-		if CollectRawClientHello(data) == nil {
+		if spec, err := SpecFromRaw(data); err == nil {
+			addSeedCollected(spec, data)
 			n++
 		}
 	}

@@ -3,6 +3,7 @@ package fingerprint
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 
 	utls "github.com/refraction-networking/utls"
@@ -65,12 +66,30 @@ func LoadCollectDir(dir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n := 0
+	type binEntry struct {
+		path    string
+		modTime int64
+	}
+	var bins []binEntry
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".bin" {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+		var modTime int64
+		if info, ierr := e.Info(); ierr == nil {
+			modTime = info.ModTime().UnixNano()
+		}
+		bins = append(bins, binEntry{path: filepath.Join(dir, e.Name()), modTime: modTime})
+	}
+	sort.Slice(bins, func(i, j int) bool {
+		if bins[i].modTime != bins[j].modTime {
+			return bins[i].modTime < bins[j].modTime
+		}
+		return bins[i].path < bins[j].path
+	})
+	n := 0
+	for _, b := range bins {
+		data, rerr := os.ReadFile(b.path)
 		if rerr != nil {
 			continue
 		}
