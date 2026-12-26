@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path"
 	"strings"
 )
 
@@ -28,6 +30,13 @@ func randomJitter(minLen, maxLen int) string {
 func serveDecoy(w http.ResponseWriter, r *http.Request, cfg *ServerConfig) {
 	if cfg != nil && cfg.proxy != nil {
 		cfg.proxy.serve(w, r)
+		return
+	}
+	if cfg != nil && cfg.decoyFS != nil {
+		if cfg.altSvcHeader != "" {
+			w.Header().Set("Alt-Svc", cfg.altSvcHeader)
+		}
+		cfg.decoyFS.ServeHTTP(w, r)
 		return
 	}
 	w.Header().Set("Server", "nginx/1.24.0")
@@ -110,4 +119,46 @@ func (p *decoyProxy) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.rp.ServeHTTP(w, r)
+}
+
+type noDirListingFS struct {
+	root http.FileSystem
+}
+
+func (n noDirListingFS) Open(name string) (http.File, error) {
+	f, err := n.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.IsDir() {
+		indexPath := path.Join(name, "index.html")
+		idx, err := n.root.Open(indexPath)
+		if err != nil {
+			f.Close()
+			return nil, os.ErrNotExist
+		}
+		idx.Close()
+	}
+	return f, nil
+}
+
+func newDecoyFileServer(dir string) http.Handler {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return nil
+	}
+	fs := http.FileServer(noDirListingFS{root: http.Dir(dir)})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fs.ServeHTTP(w, r)
+	})
 }

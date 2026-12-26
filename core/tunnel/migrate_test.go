@@ -189,3 +189,28 @@ func TestModeSelectorAdaptsDownstreamCapToObservedFreeze(t *testing.T) {
 		t.Fatalf("after 8KB freeze downCap = %d, want floor %d", got, downstreamCapMin)
 	}
 }
+
+func TestModeSelectorProactiveCapSetsSafeThreshold(t *testing.T) {
+	var ms modeSelector
+	if ms.volumeFrozen("proactive") {
+		t.Fatal("fresh network must not start frozen")
+	}
+	ms.proactiveCap("proactive", 20<<10)
+	if !ms.volumeFrozen("proactive") {
+		t.Fatal("proactiveCap should activate volume-freeze protection")
+	}
+	if got := ms.downCapFor("proactive"); got >= 20<<10 || got < downstreamCapMin {
+		t.Fatalf("proactive downCap = %d, want safe cap below 20KB", got)
+	}
+}
+
+func TestModeSelectorApplyHintSeedsLeader(t *testing.T) {
+	var ms modeSelector
+	ms.applyHint("hint-net", protocol.ModeAdvice{Mode: protocol.ModeMux, Confidence: 0.85})
+	if !ms.volumeFrozen("hint-net") {
+		t.Fatal("high-confidence mux hint should activate non-reuse mode selection")
+	}
+	if got := ms.networkLocked("hint-net").leader; got != modeMux {
+		t.Fatalf("leader = %v, want %v", got, modeMux)
+	}
+}

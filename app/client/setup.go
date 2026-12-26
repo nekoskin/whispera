@@ -66,7 +66,10 @@ func startGeoIPRefresh(ctx context.Context, stm *split_tunnel.SplitTunnelManager
 		Timeout:   90 * time.Second,
 		Transport: &http.Transport{DialContext: dial},
 	}
+	gs := split_tunnel.NewGeoSiteSet()
+	stm.SetGeoSite(gs)
 	go geo.KeepFresh(ctx, client, geoIPCachePath())
+	go gs.KeepFresh(ctx, client, geoSiteCachePath())
 }
 
 func geoIPCachePath() string {
@@ -78,6 +81,17 @@ func geoIPCachePath() string {
 		dir = os.TempDir()
 	}
 	return filepath.Join(dir, "whispera", "geoip-ru.txt")
+}
+
+func geoSiteCachePath() string {
+	if *logFilePath != "" {
+		return filepath.Join(filepath.Dir(*logFilePath), "geosite-ru.txt")
+	}
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "whispera", "geosite-ru.txt")
 }
 
 func resolveServerAddress(cfg *config.ClientConfig, resolvedTransport string) string {
@@ -118,7 +132,7 @@ func resolveKeys(cfg *config.ClientConfig) (whisperaSecret, tunnelPSK []byte) {
 	if err != nil || len(pskBytes) != 32 {
 		return nil, nil
 	}
-	if cfg.WhisperaAddr != "" {
+	if cfg.WhisperaAddr != "" || strings.EqualFold(cfg.Transport, "http-poll") {
 		whisperaSecret = pskBytes
 	}
 	return whisperaSecret, pskBytes
@@ -129,11 +143,10 @@ func applySNIOverride(cfg *config.ClientConfig) {
 	if sni == "" {
 		sni = cfg.ForceSNI
 	}
-	if sni == "" {
-		return
-	}
 	globalForceSNI.Store(sni)
-	stdlog.Printf("SNI override active: all connections will use SNI=%q", sni)
+	if sni != "" {
+		stdlog.Printf("SNI override active: all connections will use SNI=%q", sni)
+	}
 }
 
 func applyDialTraceSize(cfg *config.ClientConfig) {
@@ -145,11 +158,6 @@ func applyDialTraceSize(cfg *config.ClientConfig) {
 		return
 	}
 	tunnel.SetDialTraceMB(mb)
-	if mb < 0 {
-		stdlog.Printf("dial trace keeps every line")
-		return
-	}
-	stdlog.Printf("dial trace keeps %d MB", mb)
 }
 
 // applyShapeProfile applies the server-delivered traffic-shape profile, if the
@@ -265,18 +273,25 @@ func logDeviceID() {
 		stdlog.Printf("HWID disabled: using a random per-connection ID")
 		return
 	}
-	if deviceID, err := loadOrCreateDeviceID(); err == nil {
-		stdlog.Printf("Device ID: %x", deviceID[:8])
-	} else {
+	if _, err := loadOrCreateDeviceID(); err != nil {
 		stdlog.Printf("WARNING: Could not load/create device ID: %v", err)
 	}
 }
 
 func whisperaOptions(cfg *config.ClientConfig, whisperaSecret []byte) tunnel.WhisperaOptions {
+	httpPoll := strings.EqualFold(cfg.Transport, "http-poll")
+	frontHost := cfg.FrontHost
+	if frontHost == "" && cfg.ASNBypass != nil {
+		frontHost = cfg.ASNBypass.DomainFrontHost
+	}
+	wAddr := cfg.WhisperaAddr
+	if httpPoll && wAddr == "" {
+		wAddr = cfg.Server
+	}
 	return tunnel.WhisperaOptions{
-		EnableWhispera:   len(whisperaSecret) == 32,
+		EnableWhispera:   len(whisperaSecret) == 32 && !httpPoll,
 		WhisperaSecret:   whisperaSecret,
-		WhisperaAddr:     cfg.WhisperaAddr,
+		WhisperaAddr:     wAddr,
 		WhisperaSNI:      cfg.WhisperaSNI,
 		DropECH:          cfg.DropECH,
 		WhisperaQUICAddr: cfg.WhisperaQUICAddr,
@@ -286,6 +301,9 @@ func whisperaOptions(cfg *config.ClientConfig, whisperaSecret []byte) tunnel.Whi
 		WhisperaCertPin:  cfg.WhisperaCertPin,
 		WhisperaIDPub:    cfg.WhisperaIDPub,
 		WhisperaSelPub:   cfg.WhisperaSelPub,
+		EnableHTTPPoll:   httpPoll && len(whisperaSecret) == 32,
+		HTTPPollHost:     frontHost,
+		HTTPPollPath:     cfg.HTTPPollPath,
 		EnableGRPC:       cfg.GRPCAddr != "",
 		GRPCAddr:         cfg.GRPCAddr,
 		GRPCServerName:   cfg.GRPCServerName,

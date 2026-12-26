@@ -23,11 +23,13 @@ var (
 	collectMu    sync.RWMutex
 	collectSpecs []*utls.ClientHelloSpec
 	collectRaw   [][]byte
+	collectKeys  []string
+	collectMeta  []CollectedMeta
 	collectSeen  = map[string]bool{}
 	liveByFamily = map[string][]byte{}
 )
 
-const maxCollect = 32
+const maxCollect = 128
 
 var (
 	forcedFingerprintMu sync.RWMutex
@@ -68,7 +70,14 @@ func SetALPN(spec *utls.ClientHelloSpec, protos []string) {
 			return
 		}
 	}
-	spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{AlpnProtocols: protos})
+	alpn := &utls.ALPNExtension{AlpnProtocols: protos}
+	for i, ext := range spec.Extensions {
+		if isPSKExt(ext) {
+			spec.Extensions = slices.Insert(spec.Extensions, i, utls.TLSExtension(alpn))
+			return
+		}
+	}
+	spec.Extensions = append(spec.Extensions, alpn)
 }
 
 func DropECH(spec *utls.ClientHelloSpec) {
@@ -263,6 +272,7 @@ func addCollected(spec *utls.ClientHelloSpec, raw []byte, live bool) {
 		family = classifyBrowserFamily(raw)
 	}
 
+	meta := buildCollectedMeta(key, spec, raw, live)
 	collectMu.Lock()
 	if family != "" {
 		liveByFamily[family] = append([]byte(nil), raw...)
@@ -274,7 +284,24 @@ func addCollected(spec *utls.ClientHelloSpec, raw []byte, live bool) {
 	added := false
 	if len(collectSpecs) < maxCollect {
 		collectSpecs = append(collectSpecs, spec)
-		collectRaw = append(collectRaw, raw)
+		collectRaw = append(collectRaw, append([]byte(nil), raw...))
+		collectKeys = append(collectKeys, key)
+		collectMeta = append(collectMeta, meta)
+		if keyed {
+			collectSeen[key] = true
+		}
+		added = true
+	} else if live {
+		// Evict the oldest entry (FIFO/LRU freshness ring) so new browser
+		// versions are always accepted instead of freezing the pool forever.
+		oldKey := collectKeys[0]
+		if oldKey != "" {
+			delete(collectSeen, oldKey)
+		}
+		collectSpecs = append(collectSpecs[1:], spec)
+		collectRaw = append(collectRaw[1:], append([]byte(nil), raw...))
+		collectKeys = append(collectKeys[1:], key)
+		collectMeta = append(collectMeta[1:], meta)
 		if keyed {
 			collectSeen[key] = true
 		}

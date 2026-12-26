@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/nekoskin/whispera/core/protocol/fingerprint"
@@ -25,8 +26,12 @@ type onlinePolicySnapshot struct {
 	Patterns    []BlockPattern `json:"patterns,omitempty"`
 	LastPattern int            `json:"last_pattern,omitempty"`
 
-	Speed       map[string][]armSpeed `json:"speed,omitempty"`
-	SmallFailed map[string]int64      `json:"small_failed,omitempty"`
+	Speed       map[string][]armSpeed         `json:"speed,omitempty"`
+	SmallFailed map[string]int64              `json:"small_failed,omitempty"`
+	Hourly      map[string][polHours]hourStat `json:"hourly,omitempty"`
+	Passports   map[string]NetPassport        `json:"passports,omitempty"`
+	Adapters    map[string]*netAdapter        `json:"adapters,omitempty"`
+	PeakBps     map[string]int64              `json:"peak_bps,omitempty"`
 }
 
 var polFrozenOnce struct {
@@ -74,6 +79,10 @@ func changedPresets(saved []string) map[int]bool {
 }
 
 func (o *onlinePolicy) snapshot() onlinePolicySnapshot {
+	return o.snapshotWithParams(true)
+}
+
+func (o *onlinePolicy) snapshotWithParams(includeParams bool) onlinePolicySnapshot {
 	snap := onlinePolicySnapshot{
 		Frozen:  polFrozenFingerprint(),
 		Presets: presetIdentities(),
@@ -87,8 +96,14 @@ func (o *onlinePolicy) snapshot() onlinePolicySnapshot {
 
 		Speed:       o.speed,
 		SmallFailed: o.smallFailed,
+		Hourly:      o.hourly,
+		Passports:   o.passports,
+		PeakBps:     o.peakBps,
 	}
-	if o.tuned {
+	if len(o.adapters) > 0 {
+		snap.Adapters = o.adapters
+	}
+	if includeParams && o.tuned {
 		snap.Params = map[string][][]float64{}
 		o.live.each(func(name string, m [][]float64) { snap.Params[name] = m })
 	}
@@ -143,12 +158,44 @@ func (o *onlinePolicy) restore(snap onlinePolicySnapshot) {
 			o.smallFailed[ctx] = failedAt
 		}
 	}
-	if snap.Frozen == polFrozenFingerprint() {
-		for _, p := range snap.Patterns {
-			if len(p.Mean) == polPacketFeat {
-				o.patterns = append(o.patterns, p)
+	for ctx, buckets := range snap.Hourly {
+		valid := true
+		for _, b := range buckets {
+			if math.IsNaN(b.Alive) || math.IsInf(b.Alive, 0) || b.Alive < 0 ||
+				math.IsNaN(b.Dead) || math.IsInf(b.Dead, 0) || b.Dead < 0 ||
+				math.IsNaN(b.Live) || math.IsInf(b.Live, 0) || b.Live < 0 {
+				valid = false
+				break
 			}
 		}
+		if valid {
+			o.hourly[ctx] = buckets
+		}
+	}
+	for ctx, p := range snap.Passports {
+		if !p.empty() && p.valid() {
+			o.passports[ctx] = p
+		}
+	}
+	for ctx, bps := range snap.PeakBps {
+		if bps >= minValidGoodputBps {
+			o.peakBps[ctx] = bps
+		}
+	}
+	if snap.Frozen == polFrozenFingerprint() && len(changed) == 0 {
+		for ctx, ad := range snap.Adapters {
+			if ad.valid() {
+				ad.ensureArms()
+				o.adapters[ctx] = ad
+			}
+		}
+	}
+	for _, p := range snap.Patterns {
+		if len(p.Mean) == polPacketFeat {
+			o.patterns = append(o.patterns, p)
+		}
+	}
+	if len(o.patterns) > 0 {
 		o.lastPattern = snap.LastPattern
 	}
 }
@@ -201,6 +248,9 @@ func polValidSteps(steps []PolicyStep, keep func(arm int) bool) []PolicyStep {
 			math.IsNaN(s.Slow) || s.Slow < 0 || s.Slow > 1 || !s.Measure.valid() || !keep(s.Arm) {
 			continue
 		}
+		if s.Measure.GoodputBps > 0 && s.Measure.GoodputBps < minValidGoodputBps {
+			s.Measure.GoodputBps = 0
+		}
 		kept = append(kept, s)
 	}
 	return kept
@@ -242,42 +292,80 @@ func polParamsFrom(mats map[string][][]float64) (*polParams, bool) {
 	return live, true
 }
 
+func tunedBinPathFor(policyPath string) string {
+	return filepath.Join(filepath.Dir(policyPath), "policy-tuned.bin")
+}
+
 func (o *onlinePolicy) save(path string) error {
 	o.mu.Lock()
-	if o.rev == o.saved {
+	if o.rev == o.saved && (!o.tuned || o.tunedRev == o.savedTunedRev) {
 		o.mu.Unlock()
 		return nil
 	}
 	rev := o.rev
-	data, err := json.Marshal(o.snapshot())
+	tuned := o.tuned
+	tunedRev := o.tunedRev
+	needBin := tuned && (tunedRev != o.savedTunedRev || o.savedTunedRev == 0)
+	var binBytes []byte
+	if needBin {
+		binBytes = encodeBinaryTunedParams(o.live, polFrozenFingerprint())
+	}
+	// Keep policy-online.json compact (~70 KB instead of 5.5 MB): tuned weights
+	// live in sibling policy-tuned.bin and are only rewritten when weights change.
+	data, err := json.Marshal(o.snapshotWithParams(false))
 	o.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
+	if needBin && len(binBytes) > 0 {
+		if berr := AtomicWriteFile(tunedBinPathFor(path), binBytes, 0o600); berr != nil {
+			return berr
+		}
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := AtomicWriteFile(path, data, 0o600); err != nil {
 		return err
 	}
 	o.mu.Lock()
 	o.saved = rev
+	if needBin {
+		if tunedRev == 0 {
+			o.tunedRev = 1
+			tunedRev = 1
+		}
+		o.savedTunedRev = tunedRev
+	}
 	o.mu.Unlock()
 	return nil
 }
 
 func (o *onlinePolicy) load(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	var snap onlinePolicySnapshot
+	if err := ReadJSONWithBackup(path, &snap); err != nil {
 		return err
 	}
-	var snap onlinePolicySnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return err
+	// Try sibling binary tuned weights first (if primary JSON omitted params).
+	var binLive *polParams
+	if len(snap.Params) == 0 && snap.Frozen == polFrozenFingerprint() && len(changedPresets(snap.Presets)) == 0 {
+		for _, cand := range []string{tunedBinPathFor(path), tunedBinPathFor(path) + ".bak"} {
+			if raw, rerr := os.ReadFile(cand); rerr == nil && len(raw) > 0 {
+				if p, derr := decodeBinaryTunedParams(raw, polFrozenFingerprint()); derr == nil {
+					binLive = p
+					break
+				}
+			}
+		}
 	}
 	o.mu.Lock()
 	o.restore(snap)
+	if binLive != nil && !o.tuned {
+		o.live = binLive
+		o.tuned = true
+		o.tunedRev = 1
+		o.savedTunedRev = 1
+	} else if o.tuned {
+		o.tunedRev = 1
+		o.savedTunedRev = 0 // migrate legacy JSON params to policy-tuned.bin on next save
+	}
 	o.saved = o.rev
 	o.mu.Unlock()
 	return nil
@@ -286,3 +374,32 @@ func (o *onlinePolicy) load(path string) error {
 func SaveOnlinePolicy(path string) error { return sharedOnlinePolicy().save(path) }
 
 func LoadOnlinePolicy(path string) error { return sharedOnlinePolicy().load(path) }
+
+func (o *onlinePolicy) reset() {
+	o.mu.Lock()
+	o.live = newPolParams()
+	o.dials = map[string][]PolicyStep{}
+	o.deaths = map[string][]PolicyStep{}
+	o.chain = map[string][polChainDims]float64{}
+	o.trust = map[string][polExperts]float64{}
+	o.speed = map[string][]armSpeed{}
+	o.smallFailed = map[string]int64{}
+	o.liveDials = map[string][]liveDialRef{}
+	o.hourly = map[string][polHours]hourStat{}
+	o.passports = map[string]NetPassport{}
+	o.adapters = map[string]*netAdapter{}
+	o.peakBps = map[string]int64{}
+	o.swarmPeers = map[string]int{}
+	o.grammarSupported = map[string]bool{}
+	o.patterns = nil
+	o.lastPattern = 0
+	o.steps = 0
+	o.tuned = false
+	o.tunedRev = 0
+	o.savedTunedRev = 0
+	o.rev++
+	o.saved = o.rev
+	o.mu.Unlock()
+}
+
+func ResetOnlinePolicy() { sharedOnlinePolicy().reset() }

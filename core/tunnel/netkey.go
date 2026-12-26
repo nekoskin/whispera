@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	stdlog "log"
 	"net"
+	"strings"
 	"sync/atomic"
 )
 
@@ -52,7 +53,11 @@ func networkKey(ctx context.Context, serverAddr string) string {
 	}
 	key := hashNetwork(descriptor)
 	if prev := lastNetwork.Swap(&key); prev == nil || *prev != key {
-		stdlog.Printf("[NET] network %s (%s)", key, descriptor)
+		cleanDesc := strings.TrimPrefix(descriptor, "route:")
+	if i := strings.Index(cleanDesc, " via "); i > 0 {
+		cleanDesc = cleanDesc[:i]
+	}
+	stdlog.Printf("[Info] net/route: network %s (%s)", key, cleanDesc)
 	}
 	return key
 }

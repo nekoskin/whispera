@@ -37,6 +37,7 @@ const (
 	framedSwitchMarker  = 0xFFFF
 	framedFillerMarker  = 0xFFFE
 	framedMigrateMarker = 0xFFFD
+	framedGrammarMarker = 0xFFFC
 )
 
 type ShapeKnobs struct {
@@ -350,15 +351,25 @@ type FramedConn struct {
 	rrec []byte
 	done bool
 
-	wmu      sync.Mutex
-	batch    []byte
-	batchRef *[]byte
-	ended    bool
-	endErr   error
-	switched bool
-	pad      *ShapeBudget
-	shapeSet bool
-	shaped   bool
+	wmu          sync.Mutex
+	batch        []byte
+	batchRef     *[]byte
+	ended        bool
+	endErr       error
+	switched     bool
+	pad          *ShapeBudget
+	shapeSet     bool
+	shaped       bool
+	camo         CamoProfile
+	sni          string
+	camoDecoy    atomic.Int32
+	mimic        mimicState
+	wGrammar     WireGrammar
+	wSeed        uint32
+	rGrammar     WireGrammar
+	rSeed        uint32
+	pendingGram  atomic.Uint32
+	pendingGSeed atomic.Uint32
 
 	lastWrite  atomic.Int64
 	createdAt  int64
@@ -376,6 +387,82 @@ func (c *FramedConn) ShapeRecords(on bool) {
 	c.wmu.Lock()
 	c.shapeSet, c.shaped = true, on
 	c.wmu.Unlock()
+}
+
+func (c *FramedConn) SetSNI(sni string) {
+	c.wmu.Lock()
+	c.sni = normalizeDomain(sni)
+	c.wmu.Unlock()
+}
+
+func (c *FramedConn) SetCamoProfile(p CamoProfile) {
+	c.wmu.Lock()
+	c.camo = p
+	c.mimic.setProfile(p.Mimic, p.CustomMimic)
+	c.wmu.Unlock()
+	c.camoDecoy.Store(int32(p.DecoyMs))
+	if p.DecoyMs > 0 {
+		c.armFiller()
+	}
+}
+
+func (c *FramedConn) SetGrammar(g WireGrammar) error {
+	if !g.Valid() {
+		return errGrammarBadFrame
+	}
+	return c.sendGrammarSwitch(g, randomSeed32(), 0)
+}
+
+func (c *FramedConn) sendGrammarSwitch(g WireGrammar, seed uint32, flags byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.ended {
+		return io.ErrClosedPipe
+	}
+	if c.wGrammar == g && flags == 0 {
+		return nil
+	}
+	var ctrl [6]byte
+	ctrl[0] = byte(g)
+	binary.BigEndian.PutUint32(ctrl[1:5], seed)
+	ctrl[5] = flags
+	out := appendGrammarFrame(make([]byte, 0, 24), c.wGrammar, &c.wSeed, framedGrammarMarker, ctrl[:], 0)
+	if _, err := c.Conn.Write(out); err != nil {
+		return err
+	}
+	c.wGrammar = g
+	c.wSeed = seed
+	return nil
+}
+
+func (c *FramedConn) flushPendingGrammarLocked() error {
+	v := c.pendingGram.Swap(0)
+	if v == 0 {
+		return nil
+	}
+	g := WireGrammar(v & 0xFF)
+	seed := c.pendingGSeed.Load()
+	var ctrl [6]byte
+	ctrl[0] = byte(g)
+	binary.BigEndian.PutUint32(ctrl[1:5], seed)
+	ctrl[5] = 1
+	out := appendGrammarFrame(make([]byte, 0, 24), c.wGrammar, &c.wSeed, framedGrammarMarker, ctrl[:], 0)
+	if _, err := c.Conn.Write(out); err != nil {
+		return err
+	}
+	c.wGrammar = g
+	c.wSeed = seed
+	return nil
+}
+
+func (c *FramedConn) Grammar() WireGrammar {
+	c.wmu.Lock()
+	g := c.wGrammar
+	c.wmu.Unlock()
+	if v := c.pendingGram.Load(); v != 0 {
+		return WireGrammar(v & 0xFF)
+	}
+	return g
 }
 
 func NewFramedConn(c net.Conn, pad *ShapeBudget) *FramedConn {
@@ -402,7 +489,7 @@ func newFramedConn(c net.Conn, pad *ShapeBudget, openFill bool) *FramedConn {
 func (c *FramedConn) armFiller() {
 	intervalMs := int(Shape.fillInterval.Load())
 	openMs := int(Shape.openMs.Load())
-	if intervalMs <= 0 && !(c.openFill && openMs > 0) {
+	if intervalMs <= 0 && c.camoDecoy.Load() <= 0 && !(c.openFill && openMs > 0) {
 		return
 	}
 	if c.filling.Swap(true) {
@@ -434,6 +521,11 @@ func (c *FramedConn) fillLoop() {
 	defer timer.Stop()
 	for {
 		idleMs, intervalMs, min, max := Shape.Filler()
+		if intervalMs <= 0 {
+			if decoyMs := int(c.camoDecoy.Load()); decoyMs > 0 {
+				idleMs, intervalMs, min, max = decoyMs, decoyMs, 0, 64
+			}
+		}
 		openMs, openEvery, openMin, openMax := Shape.Opening()
 		if c.opening(openMs) {
 			timer.Reset(FillerGap(openEvery))
@@ -489,7 +581,15 @@ func (c *FramedConn) writeFiller(pad int) error {
 	if c.ended {
 		return io.ErrClosedPipe
 	}
-	return WriteFillerRecord(c.Conn, pad)
+	if pad < 0 {
+		pad = 0
+	}
+	if pad > framedMaxData {
+		pad = framedMaxData
+	}
+	out := appendGrammarFrame(make([]byte, 0, 16+pad), c.wGrammar, &c.wSeed, framedFillerMarker, nil, pad)
+	_, err := c.Conn.Write(out)
+	return err
 }
 
 func WriteFillerRecord(w io.Writer, pad int) error {
@@ -541,6 +641,9 @@ func (c *FramedConn) Write(b []byte) (int, error) {
 	if c.ended {
 		return 0, io.ErrClosedPipe
 	}
+	if err := c.flushPendingGrammarLocked(); err != nil {
+		return 0, err
+	}
 	if c.batch == nil {
 		bp := framedBatchPool.Get().(*[]byte)
 		c.batchRef = bp
@@ -553,15 +656,29 @@ func (c *FramedConn) Write(b []byte) (int, error) {
 		shaped = c.shaped
 	}
 	sent := 0
+	slept := false
+	bulk := len(b) > 2048
 	for len(b) > 0 {
 		var n, pad int
-		if shaped {
+		var pace time.Duration
+		if c.mimic.mode != MimicOff && !bulk {
+			n, pad, pace = c.mimic.plan(len(b))
+		} else if shaped && !bulk {
 			n, pad = shapedPlan(len(b))
 		} else {
 			n = chunkLen(len(b))
 		}
+		if c.camo.RecordCap > 0 && n > c.camo.RecordCap {
+			n = c.camo.RecordCap
+		}
 		if n > framedMaxData {
 			n = framedMaxData
+		}
+		if c.camo.PadRatio > 0 && c.mimic.mode == MimicOff {
+			maxExtra := int(float64(n) * c.camo.PadRatio)
+			if maxExtra > 0 {
+				pad += mrand.Intn(maxExtra + 1)
+			}
 		}
 		if pad > framedMaxData-n {
 			pad = framedMaxData - n
@@ -569,19 +686,21 @@ func (c *FramedConn) Write(b []byte) (int, error) {
 		if c.pad.take() {
 			pad += ShapePadLen(framedMaxData - n - pad)
 		}
-		out := c.batch[:0]
-		out = append(out, 0x17, 0x03, 0x03)
-		out = binary.BigEndian.AppendUint16(out, uint16(2+n+pad))
-		out = binary.BigEndian.AppendUint16(out, uint16(n))
-		out = append(out, b[:n]...)
-		out = AppendShapePad(out, pad)
+		out := appendGrammarFrame(c.batch[:0], c.wGrammar, &c.wSeed, uint16(n), b[:n], pad)
 		if _, err := c.Conn.Write(out); err != nil {
 			c.batch = out[:0]
 			return sent, err
 		}
+		if c.sni != "" {
+			SharedSignatureGuard().ObserveTunnelFrame(c.sni, len(out))
+		}
 		c.batch = out[:0]
 		sent += n
 		b = b[n:]
+		if pace > 0 && len(b) > 0 && !slept {
+			slept = true
+			time.Sleep(pace)
+		}
 	}
 	return sent, nil
 }
@@ -613,40 +732,44 @@ func (c *FramedConn) Read(b []byte) (int, error) {
 }
 
 func (c *FramedConn) readRecord() ([]byte, error) {
-	var hdr [5]byte
-	if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
-		return nil, err
+	for {
+		marker, payload, err := readGrammarFrame(c.Conn, c.rGrammar, &c.rSeed, func(n int64) { c.rxWire.Add(n) }, &c.rrec)
+		if err != nil {
+			return nil, err
+		}
+		if marker == framedSwitchMarker {
+			return nil, ErrSwitchRaw
+		}
+		if marker == framedMigrateMarker {
+			return nil, ErrMigrate
+		}
+		if marker == framedFillerMarker {
+			continue
+		}
+		if marker == framedGrammarMarker {
+			if len(payload) < 6 {
+				return nil, errGrammarBadFrame
+			}
+			nextG := WireGrammar(payload[0])
+			if !nextG.Valid() {
+				return nil, errGrammarBadFrame
+			}
+			seed := binary.BigEndian.Uint32(payload[1:5])
+			flags := payload[5]
+			c.rGrammar = nextG
+			c.rSeed = seed
+			if flags&1 == 0 {
+				c.pendingGSeed.Store(seed ^ 0x9e3779b9)
+				c.pendingGram.Store(uint32(nextG) | 0x100)
+			}
+			continue
+		}
+		dataLen := int(marker)
+		if dataLen > len(payload) {
+			return nil, errFramedBadRecord
+		}
+		return payload[:dataLen], nil
 	}
-	c.rxWire.Add(int64(len(hdr)))
-	if hdr[0] != 0x17 {
-		return nil, errFramedBadRecord
-	}
-	body := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if body < 2 || body > framedWireTarget {
-		return nil, errFramedBadRecord
-	}
-	if cap(c.rrec) < body {
-		c.rrec = make([]byte, body)
-	}
-	rec := c.rrec[:body]
-	if _, err := io.ReadFull(c.Conn, rec); err != nil {
-		return nil, err
-	}
-	c.rxWire.Add(int64(body))
-	dataLen := int(binary.BigEndian.Uint16(rec[0:2]))
-	if dataLen == framedSwitchMarker {
-		return nil, ErrSwitchRaw
-	}
-	if dataLen == framedMigrateMarker {
-		return nil, ErrMigrate
-	}
-	if dataLen == framedFillerMarker {
-		return c.readRecord()
-	}
-	if 2+dataLen > body {
-		return nil, errFramedBadRecord
-	}
-	return rec[2 : 2+dataLen], nil
 }
 
 func (c *FramedConn) SwitchRaw() error {
@@ -665,6 +788,7 @@ func (c *FramedConn) Migrate() error {
 	if c.ended {
 		return c.endErr
 	}
+	_ = c.flushPendingGrammarLocked()
 	c.ended = true
 	c.endErr = c.writeMarker(framedMigrateMarker)
 	c.releaseBatchLocked()
@@ -682,11 +806,7 @@ func (c *FramedConn) writeMarker(marker uint16) error {
 	if c.pad.take() {
 		pad = ShapePadLen(framedMaxData)
 	}
-	out := make([]byte, 0, 5+2+pad)
-	out = append(out, 0x17, 0x03, 0x03)
-	out = binary.BigEndian.AppendUint16(out, uint16(2+pad))
-	out = binary.BigEndian.AppendUint16(out, marker)
-	out = AppendShapePad(out, pad)
+	out := appendGrammarFrame(make([]byte, 0, 24+pad), c.wGrammar, &c.wSeed, marker, nil, pad)
 	_, err := c.Conn.Write(out)
 	return err
 }
@@ -697,6 +817,7 @@ func (c *FramedConn) EndStream() error {
 	if c.ended {
 		return c.endErr
 	}
+	_ = c.flushPendingGrammarLocked()
 	c.ended = true
 	c.endErr = c.writeMarker(0)
 	c.releaseBatchLocked()

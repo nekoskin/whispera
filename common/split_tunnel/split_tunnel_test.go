@@ -71,32 +71,40 @@ func geoWith(t *testing.T, cidrs ...string) *GeoIPSet {
 	return g
 }
 
-func TestBypassByCountryUsesResolvedAddress(t *testing.T) {
+func geoSiteWith(t *testing.T, entries ...string) *GeoSiteSet {
+	t.Helper()
+	g := NewGeoSiteSet()
+	d, err := parseGeoSite(strings.NewReader(strings.Join(entries, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.data.Store(d)
+	return g
+}
+
+func TestBypassByCountryUsesGeoSiteWithoutDNS(t *testing.T) {
 	stm := NewSplitTunnelManager()
 	stm.SetEnabled(true)
 	stm.SetGeoIP(geoWith(t, "176.114.122.0/24"))
+	stm.SetGeoSite(geoSiteWith(t, "+.avito.ru"))
 
 	calls := 0
 	setResolvers(stm, func(host string) []net.IP {
 		calls++
-		switch host {
-		case "avito.ru":
-			return []net.IP{net.ParseIP("176.114.122.24")}
-		default:
-			return []net.IP{net.ParseIP("1.1.1.1")}
-		}
+		return []net.IP{net.ParseIP("176.114.122.24")}
 	})
 
 	if !stm.ShouldBypassByHostname("avito.ru") {
-		t.Fatal("host resolving inside the country list must go direct")
+		t.Fatal("host in geosite must go direct")
+	}
+	if !stm.ShouldBypassByHostname("m.avito.ru") {
+		t.Fatal("subdomain of +.entry in geosite must go direct")
 	}
 	if stm.ShouldBypassByHostname("example.com") {
-		t.Fatal("host outside the list must stay in the tunnel")
+		t.Fatal("host outside geosite must stay in the tunnel even if DNS points into geoip")
 	}
-
-	stm.ShouldBypassByHostname("avito.ru")
-	if calls != 2 {
-		t.Fatalf("verdict must be cached, got %d lookups for 3 requests", calls)
+	if calls != 0 {
+		t.Fatalf("geosite domain routing must not invoke DNS, got %d lookups", calls)
 	}
 }
 
@@ -117,12 +125,10 @@ func TestBypassByCountryCoversIPv6(t *testing.T) {
 	stm := NewSplitTunnelManager()
 	stm.SetEnabled(true)
 	stm.SetGeoIP(geoWith(t, "2a02:6b8::/32", "176.114.122.0/24"))
-	setResolvers(stm, func(host string) []net.IP {
-		return []net.IP{net.ParseIP("2a02:6b8:23::225")}
-	})
+	stm.SetGeoSite(geoSiteWith(t, "+.yandex.ru"))
 
 	if !stm.ShouldBypassByHostname("yandex.ru") {
-		t.Fatal("a host reachable only over IPv6 must still match the country list")
+		t.Fatal("host in geosite must match the country list")
 	}
 	if !stm.ShouldBypassByIP("2a02:6b8:23::225") {
 		t.Fatal("IPv6 literal must match the country list")
@@ -158,15 +164,10 @@ func TestAppRuleForcesTunnelOverGeoIP(t *testing.T) {
 	stm.SetEnabled(true)
 	stm.CreateDefaultRules()
 	stm.SetGeoIP(geoWith(t, "176.114.122.0/24"))
-	setResolvers(stm, func(host string) []net.IP {
-		if host == "avito.ru" {
-			return []net.IP{net.ParseIP("176.114.122.24")}
-		}
-		return []net.IP{net.ParseIP("1.1.1.1")}
-	})
+	stm.SetGeoSite(geoSiteWith(t, "+.avito.ru"))
 
 	if !stm.ShouldBypassByHostname("avito.ru") {
-		t.Fatal("without a rule the country list decides")
+		t.Fatal("without a rule geosite decides")
 	}
 
 	if err := stm.LoadAppRules(`[
@@ -174,13 +175,14 @@ func TestAppRuleForcesTunnelOverGeoIP(t *testing.T) {
 		{"kind":"domain-keyword","keyword":"tracker","action":"PROXY"},
 		{"kind":"domain-exact","domain":"vk.com","action":"DIRECT"},
 		{"kind":"ip-cidr","cidr":"5.255.255.0/24","action":"DIRECT"},
-		{"kind":"domain-suffix","suffix":"ads.example","action":"REJECT"}
+		{"kind":"domain-suffix","suffix":"ads.example","action":"REJECT"},
+		{"kind":"geoip","action":"DIRECT"}
 	]`); err != nil {
 		t.Fatal(err)
 	}
 
 	if stm.ShouldBypassByHostname("avito.ru") {
-		t.Fatal("an explicit tunnel rule must beat the country list")
+		t.Fatal("an explicit tunnel rule must beat geosite")
 	}
 	if stm.ShouldBypassByHostname("my.tracker.ru") {
 		t.Fatal("keyword rule must apply")

@@ -136,3 +136,12 @@ testdata/
 /censor
 /clientinsert
 /goclient
+
+# Local multi-platform build & ADB deploy scripts (stay local)
+/build-deploy.ps1
+/build-deploy.cmd
+/build-android-inner.sh
+/build-linux-inner.sh
+/dist-builds/
+/start-gemma4.cmd
+/tasks.md

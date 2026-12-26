@@ -159,7 +159,7 @@ func connectFailure(symptom protocol.Symptom) (FailureCause, bool) {
 	switch {
 	case !domesticUp:
 		c.Cause = CauseNetworkDown
-	case symptom == protocol.SymptomLocal:
+	case symptom == protocol.SymptomLocal || symptom == protocol.SymptomError:
 		return c, false
 	case !foreignUp:
 		c.Cause = CauseForeignCut
@@ -183,14 +183,12 @@ func (m *Manager) noteFailure(c FailureCause) {
 		prev = m.failure.Load()
 	}
 	if prev == nil || prev.Cause != c.Cause {
-		detail := ""
-		if c.Wire != "" && c.Wire != "none" {
-			detail += ", wire=" + c.Wire
+		sym := symptomTag(protocol.Symptom(c.Symptom))
+		if sym != "" && sym != "ok" {
+			stdlog.Printf("[Error] policy/bypass: %s (%s)", causeText[c.Cause], sym)
+		} else {
+			stdlog.Printf("[Error] policy/bypass: %s", causeText[c.Cause])
 		}
-		if c.Pattern > 0 {
-			detail += fmt.Sprintf(", pattern #%d", c.Pattern)
-		}
-		stdlog.Printf("[DIAL] problem: %s (%s%s)", causeText[c.Cause], c.Symptom, detail)
 	}
 }
 
@@ -217,8 +215,11 @@ func formatDialReason(arm int, last int, had bool, prev protocol.Symptom) string
 	case !had:
 		return "first dial"
 	case arm != last:
-		return fmt.Sprintf("switch from arm %d (%s)", last, symptomTag(prev))
-	case prev != protocol.SymptomOK:
+		if prev != "" && prev != protocol.SymptomOK {
+			return fmt.Sprintf("switch from arm %d (%s)", last, symptomTag(prev))
+		}
+		return fmt.Sprintf("switch from arm %d", last)
+	case prev != "" && prev != protocol.SymptomOK:
 		return "retry (" + symptomTag(prev) + ")"
 	default:
 		return "kept"
@@ -325,15 +326,32 @@ func dialRowReason(row dialRow) string {
 
 func logDialRow(net string, row dialRow) {
 	reason := dialRowReason(row)
-	dialHist.mu.Lock()
-	header := dialHist.rows%25 == 0
-	dialHist.rows++
-	dialHist.mu.Unlock()
-	if header {
-		stdlog.Printf("[DIAL] %-9s %-3s %-32s %-6s %-9s %-9s %s", "net", "arm", "profile", "chance", "trust", "result", "reason")
+	outcome := dialOutcome(row)
+	if outcome == "alive" && reason == "kept" {
+		return
 	}
-	stdlog.Printf("[DIAL] %-9s %-3d %-32s %-6s %-9s %-9s %s", net, row.arm, row.set, fmt.Sprintf("%.0f%%", row.predict*100),
-		fmt.Sprintf("%.2f/%.2f", row.trust, row.check), dialOutcome(row), reason)
+	profile := row.set
+	if profile == "" {
+		profile = fmt.Sprintf("profile #%d", row.arm)
+	}
+	if outcome == "alive" {
+		switch {
+		case reason == "first dial":
+			stdlog.Printf("[Info] policy/bypass: active profile %s (%.0f%%)", profile, row.predict*100)
+		case strings.HasPrefix(reason, "switch "):
+			stdlog.Printf("[Warning] policy/bypass: switched to %s (%s)", profile, reason)
+		case strings.HasPrefix(reason, "retry"):
+			stdlog.Printf("[Info] policy/bypass: recovered with %s", profile)
+		default:
+			stdlog.Printf("[Info] policy/bypass: %s: %s", profile, reason)
+		}
+		return
+	}
+	why := symptomTag(row.symptom)
+	if why == "" || why == "ok" {
+		why = reason
+	}
+	stdlog.Printf("[Warning] policy/bypass: %s failed (%s)", profile, why)
 }
 
 // One line per dial for the trainer, off unless WHISPERA_DIAL_TRACE names a
@@ -428,6 +446,7 @@ func defaultDialTracePath() string {
 	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 		return ""
 	}
+
 	return filepath.Join(dir, "dials.csv")
 }
 
@@ -493,6 +512,15 @@ func recordDial(row dialRow) {
 	}
 	logDialRow(net, row)
 
+	// Keep dials.csv clean for neural fine-tuning: skip harmless idle UDP/flow
+	// closes (live_end|stall), canceled/local connect errors, and fail-fast
+	// cooldown rejections (lat < 100ms) where no TCP SYN was even sent.
+	if (row.stage == dialStageLiveEnd && row.symptom == protocol.SymptomStall) ||
+		(row.stage == dialStageConnect && (row.symptom == protocol.SymptomError || row.symptom == protocol.SymptomLocal ||
+			(row.symptom == protocol.SymptomTCPSilent && row.latency < 100*time.Millisecond))) {
+		return
+	}
+
 	f := dialTraceFile()
 	if f == nil {
 		return
@@ -528,7 +556,11 @@ func dialTraceTrains(fields []string) bool {
 		return false
 	}
 	switch fields[5] {
-	case dialStageHandshake, dialStageLiveReset, dialStageLiveEnd:
+	case dialStageHandshake, dialStageLiveReset:
+	case dialStageLiveEnd:
+		if len(fields) >= 8 && fields[7] == string(protocol.SymptomStall) {
+			return false
+		}
 	default:
 		return false
 	}

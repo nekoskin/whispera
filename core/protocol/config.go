@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"net"
+	"net/http"
 	"sync"
 	"syscall"
 	"time"
@@ -19,6 +20,10 @@ type ClientConfig struct {
 	ServerAddr    string
 	ServerName    string
 	ServerNames   []string
+	FrontHost     string
+	HTTPPollPath  string
+	HTTPPollPlain bool // test-only: allow http:// without TLS
+	HTTPPollSkipVerify bool // test-only: skip TLS cert verify
 	SharedSecret  []byte
 	ServerCertPin string
 	ServerIDPub   string
@@ -34,12 +39,17 @@ type ClientConfig struct {
 	DropECH          bool
 	DropPQ           bool
 	PadToMSS         bool
+	PadTarget        int
+	Scramble         int
+	ALPN             []string
 	Levers           *ConnLevers
 	Arm              int
 	HelloID          utls.ClientHelloID
 	HelloRaw         []byte
 	HandshakeTimeout time.Duration
 	OpeningRecordCap int
+	OpeningSplit     int // polymorphic opening-flight record splits (breaks TLS-in-TLS & first-packet signatures)
+	OpeningJitter    int // random byte jitter applied to opening record sizes (±N bytes)
 	OnConnected      func(local, remote net.Addr, connect time.Duration)
 	OnHelloSent      func()
 	OnHandshake      func(result HandshakeResult, symptom Symptom, latency time.Duration)
@@ -54,13 +64,15 @@ type ClientConfig struct {
 type ServerConfig struct {
 	ListenAddr       string
 	ExtraListenAddrs []string
-	BackendH2CAddr   string
+	PlainListenAddr  string
 	TLSCert          string
 	TLSKey           string
 	Domain           string
 	ACMEDir          string
 	DecoyOrigin      string
+	DecoyDir         string
 	DecoyCertDir     string
+	HTTPPollPath     string
 	AsymBiasRatio    float64
 	SharedSecret     []byte
 
@@ -83,7 +95,9 @@ type AcceptedConn struct {
 }
 
 type sessionRegistry struct {
-	proxy *decoyProxy
+	proxy    *decoyProxy
+	decoyFS  http.Handler
+	httpPoll *httpPollHub
 
 	seenTokens tokenSeenSet
 	selectors  selectorIndex

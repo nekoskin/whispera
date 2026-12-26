@@ -21,9 +21,9 @@ const (
 	helloLimitRelaxMax    = 128
 	helloMinGap           = 60 * time.Millisecond
 	helloBurstWindow      = time.Minute
-	escalatedFreezeSpan   = 10 * time.Minute
+	escalatedFreezeSpan   = 90 * time.Second
 	deadProbeGapFirst     = helloChainGap + helloChainSlack
-	deadProbeGapMax       = time.Minute
+	deadProbeGapMax       = 5 * time.Second
 )
 
 type helloFingerprint struct {
@@ -87,6 +87,8 @@ type helloNet struct {
 	suspect     *helloMark
 	lastFailed  bool
 	dropped     int
+	connectFails    int
+	lastConnectFail time.Time
 	recent      []time.Time
 	single      chan struct{}
 	held        helloFingerprint
@@ -120,9 +122,9 @@ func (g *helloGate) net(key string) *helloNet {
 func (g *helloGate) dead(key string, anyAlive func() bool) (*helloNet, bool) {
 	g.mu.Lock()
 	n := g.net(key)
-	dropping, failed := n.dropped > 0, n.lastFailed
+	dropping, failed, connDead := n.dropped > 0, n.lastFailed, n.connectFails  >= 3
 	g.mu.Unlock()
-	return n, dropping || failed && !anyAlive()
+	return  n, dropping || connDead || failed && !anyAlive()
 }
 
 func (g *helloGate) admit(ctx context.Context, key string, anyAlive func() bool) (func(), error) {
@@ -139,21 +141,25 @@ func (g *helloGate) admit(ctx context.Context, key string, anyAlive func() bool)
 		<-n.single
 		return func() {}, nil
 	}
-	if err := g.awaitProbe(ctx, n); err != nil {
+	if err := g.awaitProbe(ctx, n, anyAlive); err != nil {
 		<-n.single
 		return nil, err
 	}
 	return func() { <-n.single }, nil
 }
 
-func (g *helloGate) awaitProbe(ctx context.Context, n *helloNet) error {
+func (g *helloGate) awaitProbe(ctx context.Context, n *helloNet, anyAlive func() bool) error {
 	for {
+		alive := anyAlive != nil && anyAlive()
 		g.mu.Lock()
 		now := g.now()
-		at := n.nextProbe(now)
+		at := n.nextProbe(now, alive)
 		g.mu.Unlock()
 		if !now.Before(at) {
 			return nil
+		}
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(at) {
+			return context.DeadlineExceeded
 		}
 		t := time.NewTimer(at.Sub(now))
 		select {
@@ -165,19 +171,45 @@ func (g *helloGate) awaitProbe(ctx context.Context, n *helloNet) error {
 	}
 }
 
-func (n *helloNet) nextProbe(now time.Time) time.Time {
+func (n *helloNet) nextProbe(now time.Time, anyAlive bool) time.Time {
+
+	if n.connectFails >= 3 {
+		// Brief blips retry quickly (2s -> 4s -> 8s); sustained tcp_silent (6+ fails)
+		// cools down to 15s single-probe so we don't keep resetting sliding-window IP bans
+		// while still recovering quickly once a brief route blip clears.
+		const connectFailCooldownMax = 15 * time.Second
+		gap := 2 * time.Second
+		for i := 3; i < n.connectFails && gap < connectFailCooldownMax; i++ {
+			gap *= 2
+		}
+		if gap > connectFailCooldownMax {
+			gap = connectFailCooldownMax
+		}
+		return n.lastConnectFail.Add(gap)
+	}
+
 	if n.dropped == 0 {
 		return time.Time{}
 	}
 	gap := deadProbeGapFirst
-	for i := 1; i < n.dropped && gap < deadProbeGapMax; i++ {
+	maxGap := deadProbeGapMax
+	if anyAlive {
+		// When proven working arms exist, keep probe pacing short so a few dropped
+		// exploration/diagnostic handshakes never stall the whole client for 60s.
+		maxGap = 2 * deadProbeGapFirst
+	}
+	for i := 1; i < n.dropped && gap < maxGap; i++ {
 		gap *= 2
 	}
-	at := n.last.Add(min(gap, deadProbeGapMax))
-	if n.dropped >= helloChainSafe {
-		if room := n.burstRoomAt(now); room.After(at) {
-			return room
-		}
+	at := n.last.Add(min(gap, maxGap))
+	if !anyAlive && n.dropped >= helloChainSafe {
+		room := n.burstRoomAt(now)
+	if capAt := n.last.Add(deadProbeGapMax); room.After(capAt) {
+		room = capAt
+	}
+	if room.After(at) {
+		return room
+	}
 	}
 	return at
 }
@@ -383,18 +415,25 @@ func (g *helloGate) settle(key string, mark *helloMark, result protocol.Handshak
 		if n.holding {
 			stdlog.Printf("[HELLO] recovered after %d silent drops: fingerprint unlocked", n.dropped)
 		}
-		n.lastFailed, n.dropped, n.holding = false, 0, false
-	case connectFailed || result != protocol.HandshakeLocal:
+		n.lastFailed, n.dropped, n.holding, n.connectFails = false, 0, false, 0
+	case connectFailed:
 		n.lastFailed = true
+		now := g.now()
+		if n.connectFails == 0 || now.Sub(n.lastConnectFail) >= 2 * time.Second {
+			n.connectFails++
+			n.lastConnectFail = now
+		}
+	case result != protocol.HandshakeLocal:
+		n.lastFailed = true
+		n.connectFails = 0
 	}
 	if result == protocol.HandshakeIncomplete {
 		if mark == nil || mark.seq > n.releasedSeq {
 			n.dropped++
-			g.holdFingerprint(key, n, sent)
+			if n.dropped >= helloChainSafe {
+				g.holdFingerprint(key, n, sent)
+			}
 		}
-	}
-	if mark == nil {
-		return
 	}
 	if !mark.settled {
 		mark.settled = true

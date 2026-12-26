@@ -31,7 +31,7 @@ const (
 	volumeFreezeMinBytes = 12 << 10
 	volumeFreezeMaxBytes = 24 << 10
 
-	StreamStallSilence = 5 * time.Second
+	StreamStallSilence = 12 * time.Second
 
 	tlsRecordHeaderLen = 5
 )
@@ -117,6 +117,8 @@ func helloSymptom(result HandshakeResult, err error) Symptom {
 
 type LiveEnd struct {
 	Dur        time.Duration
+	ActiveDur  time.Duration
+	ActiveDown int64
 	Moved      int64
 	Down       int64
 	Reset      bool

@@ -5,6 +5,7 @@ import (
 	stdlog "log"
 	"strconv"
 	"strings"
+	"sync"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/cryptobyte"
@@ -145,13 +146,26 @@ func describeHello(hello []byte, records int, choice dialChoice) (string, error)
 	return strings.Join(fields, " "), nil
 }
 
+var (
+	lastHelloMu sync.Mutex
+	lastHello   = map[string]string{}
+)
+
 func logHello(src, dst string, hello []byte, records int, choice dialChoice) {
 	fields, err := describeHello(hello, records, choice)
 	if err != nil {
-		stdlog.Printf("[PCAP] hello %s -> %s parse failed: %v", src, dst, err)
+		stdlog.Printf("[Warning] transport/tls: ClientHello parse failed (%s -> %s): %v", src, dst, err)
 		return
 	}
-	if fields != "" {
-		stdlog.Printf("[PCAP] hello %s -> %s (%s)", src, dst, fields)
+	if fields == "" {
+		return
 	}
+	lastHelloMu.Lock()
+	same := lastHello[dst] == fields
+	lastHello[dst] = fields
+	lastHelloMu.Unlock()
+	if same {
+		return
+	}
+	stdlog.Printf("[Info] transport/tls: ClientHello -> %s (%s)", dst, fields)
 }

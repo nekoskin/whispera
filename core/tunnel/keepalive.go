@@ -51,13 +51,20 @@ func (s *idleSet) setLimit(n int) {
 
 type parkedConn struct {
 	net.Conn
-	alive  chan bool
-	fresh  bool
-	filled time.Time
+	alive   chan bool
+	fresh   bool
+	filled  time.Time
+	writeMu sync.Mutex
+	taken   bool
 }
 
 func (s *idleSet) fillLoop() {
 	defer s.filling.Store(false)
+	type fillTarget struct {
+		c   *parkedConn
+		pad int
+		now time.Time
+	}
 	for {
 		_, intervalMs, _, _ := protocol.Shape.Filler()
 		wait := time.Second
@@ -72,6 +79,7 @@ func (s *idleSet) fillLoop() {
 			return
 		}
 		now := time.Now()
+		var targets []fillTarget
 		for _, c := range s.conns {
 			pad, ok := protocol.FillerPad()
 			if !ok {
@@ -81,11 +89,19 @@ func (s *idleSet) fillLoop() {
 				pad = 0
 			}
 			c.filled = now
-			_ = c.SetWriteDeadline(now.Add(fillerWriteWait))
-			_ = protocol.WriteFillerRecord(c, pad)
-			_ = c.SetWriteDeadline(time.Time{})
+			targets = append(targets, fillTarget{c: c, pad: pad, now: now})
 		}
 		s.mu.Unlock()
+
+		for _, t := range targets {
+			t.c.writeMu.Lock()
+			if !t.c.taken {
+				_ = t.c.SetWriteDeadline(t.now.Add(fillerWriteWait))
+				_ = protocol.WriteFillerRecord(t.c, t.pad)
+				_ = t.c.SetWriteDeadline(time.Time{})
+			}
+			t.c.writeMu.Unlock()
+		}
 	}
 }
 
@@ -148,8 +164,14 @@ func (s *idleSet) takeMatching(fits func(net.Conn) bool, freshOnly bool) net.Con
 		s.mu.Unlock()
 
 		if c.reclaim() {
+			c.writeMu.Lock()
+			c.taken = true
+			c.writeMu.Unlock()
 			return c.Conn
 		}
+		c.writeMu.Lock()
+		c.taken = true
+		c.writeMu.Unlock()
 		c.Close()
 	}
 }
@@ -220,6 +242,8 @@ type keepAliveStream struct {
 
 	swapMu     sync.Mutex
 	writeMu    sync.Mutex
+	readMu     sync.Mutex
+	rawActive  atomic.Bool
 	pad        *protocol.ShapeBudget
 	token      []byte
 	ctx        context.Context
@@ -248,7 +272,30 @@ func (c *keepAliveStream) Write(b []byte) (int, error) {
 }
 
 func (c *keepAliveStream) Read(b []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	for {
+		if c.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		if c.rawActive.Load() {
+			src := c.raw
+			if src == nil {
+				c.swapMu.Lock()
+				src = c.base
+				c.swapMu.Unlock()
+			}
+			n, err := src.Read(b)
+			if n > 0 {
+				now := time.Now().UnixNano()
+				c.lastRead.Store(now)
+				c.firstRead.CompareAndSwap(0, now)
+			}
+			if c.closed.Load() && err != nil {
+				return n, net.ErrClosed
+			}
+			return n, err
+		}
 		c.swapMu.Lock()
 		down := c.down
 		c.swapMu.Unlock()
@@ -258,6 +305,9 @@ func (c *keepAliveStream) Read(b []byte) (int, error) {
 			c.lastRead.Store(now)
 			c.firstRead.CompareAndSwap(0, now)
 		}
+		if c.closed.Load() && err != nil {
+			return n, net.ErrClosed
+		}
 		if errors.Is(err, io.EOF) {
 			c.sawEnd.Store(true)
 		}
@@ -265,6 +315,10 @@ func (c *keepAliveStream) Read(b []byte) (int, error) {
 			if merr := c.migrate(); merr != nil {
 				return 0, merr
 			}
+			continue
+		}
+		if errors.Is(err, protocol.ErrSwitchRaw) {
+			c.rawActive.Store(true)
 			continue
 		}
 		return n, err
@@ -303,7 +357,14 @@ func (c *keepAliveStream) migrate() error {
 	base := newDecoyLeaveConn(conn)
 	up := protocol.NewFramedConnFilling(base, c.pad)
 	if levers, ok := protocol.LeversOf(conn); ok {
-		up.ShapeRecords(levers.Shaped)
+		if c.m != nil {
+			c.m.applyStreamCamo(up, levers)
+		} else {
+			up.ShapeRecords(levers.Shaped)
+			if levers.Camo.Active() {
+				up.SetCamoProfile(levers.Camo)
+			}
+		}
 	}
 
 	c.writeMu.Lock()
@@ -326,13 +387,21 @@ func (c *keepAliveStream) migrate() error {
 }
 
 func (c *keepAliveStream) SpliceTo(dst net.Conn) (int64, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	var total int64
 	for {
+		if c.closed.Load() {
+			return total, net.ErrClosed
+		}
 		c.swapMu.Lock()
 		down := c.down
 		c.swapMu.Unlock()
 		n, err := buf.Copy(buf.NewReader(down), buf.NewWriter(dst))
 		total += n
+		if c.closed.Load() {
+			return total, net.ErrClosed
+		}
 		if errors.Is(err, protocol.ErrMigrate) {
 			if merr := c.migrate(); merr != nil {
 				return total, merr
@@ -342,6 +411,7 @@ func (c *keepAliveStream) SpliceTo(dst net.Conn) (int64, error) {
 		if !errors.Is(err, protocol.ErrSwitchRaw) {
 			return total, err
 		}
+		c.rawActive.Store(true)
 		src := c.raw
 		if src == nil {
 			src = c.base
@@ -394,10 +464,13 @@ func (c *keepAliveStream) Close() error {
 			err = up.EndStream()
 		}
 		c.writeMu.Unlock()
-		if err != nil || down.SwitchedRaw() {
+		if err != nil || down.SwitchedRaw() || c.rawActive.Load() {
 			base.Close()
 			return
 		}
+		// Wake any active reader (buf.Relay) immediately so it releases readMu
+		// before drainToEnd touches down or parks base in m.idle.
+		_ = base.SetReadDeadline(time.Now())
 		hot := false
 		if d, ok := base.(*decoyLeaveConn); ok && d.acct != nil {
 			capBytes := downstreamCapBytes
@@ -406,13 +479,16 @@ func (c *keepAliveStream) Close() error {
 			}
 			hot = d.acct.down.Add(down.RxWire()) >= capBytes && (c.mode.capped() || c.m.modes.volumeFrozen(c.network))
 		}
-		switch {
-		case quiet:
-			base.SetReadDeadline(time.Now().Add(drainWait))
-		case hot:
-			base.SetReadDeadline(time.Now().Add(retireWait))
-		}
 		go func() {
+			c.readMu.Lock()
+			defer c.readMu.Unlock()
+			_ = base.SetReadDeadline(time.Time{})
+			switch {
+			case quiet:
+				base.SetReadDeadline(time.Now().Add(drainWait))
+			case hot:
+				base.SetReadDeadline(time.Now().Add(retireWait))
+			}
 			ran, isFrozen := false, false
 			frozen := func() bool {
 				if !ran {

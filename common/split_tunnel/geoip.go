@@ -196,7 +196,7 @@ func writeCache(path string, data []byte) error {
 
 func (g *GeoIPSet) KeepFresh(ctx context.Context, client *http.Client, cachePath string) {
 	if n, err := g.LoadFile(cachePath); err == nil {
-		stdlog.Printf("[geoip] loaded %d networks from cache", n)
+		_ = n
 	}
 
 	refresh := func() bool {
@@ -208,7 +208,7 @@ func (g *GeoIPSet) KeepFresh(ctx context.Context, client *http.Client, cachePath
 				continue
 			}
 			if changed {
-				stdlog.Printf("[geoip] updated, %d networks", n)
+				_ = n
 			} else {
 				stdlog.Printf("There are currently no changes to the geo files.")
 			}

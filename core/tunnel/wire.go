@@ -61,6 +61,8 @@ type wireSegment struct {
 	at      time.Time
 	inbound bool
 	ttl     uint8
+	ipid    uint16
+	df      bool
 	tcp     *layers.TCP
 	frame   []byte
 	length  int
@@ -115,14 +117,19 @@ func newWireWatch() *wireWatch {
 	return &wireWatch{flows: map[string]*wireFlow{}, advanced: make(chan struct{}), serverTTL: map[string]uint8{}, opening: map[string][]wireSegment{}, live: map[string]*liveTail{}, hops: map[string]wireHop{}}
 }
 
-func packetTTL(pkt gopacket.Packet) uint8 {
+func packetIPMeta(pkt gopacket.Packet) (ttl uint8, ipid uint16, df bool) {
 	switch ip := pkt.NetworkLayer().(type) {
 	case *layers.IPv4:
-		return ip.TTL
+		return ip.TTL, ip.Id, ip.Flags&layers.IPv4DontFragment != 0
 	case *layers.IPv6:
-		return ip.HopLimit
+		return ip.HopLimit, 0, false
 	}
-	return 0
+	return 0, 0, false
+}
+
+func packetTTL(pkt gopacket.Packet) uint8 {
+	ttl, _, _ := packetIPMeta(pkt)
+	return ttl
 }
 
 const phantomDefaultTTL = 4
@@ -252,15 +259,15 @@ func (w *wireWatch) see(pkt gopacket.Packet) {
 	if found && !inbound || !found && tcp.SYN && !tcp.ACK {
 		w.noteHopLocked(pkt, at)
 	}
+	ttl, ipid, df := packetIPMeta(pkt)
 	if !found && tcp.SYN {
-		w.noteOpening(src, dst, wireSegment{at: at, inbound: tcp.ACK, ttl: packetTTL(pkt), tcp: tcp, frame: frame, length: length})
+		w.noteOpening(src, dst, wireSegment{at: at, inbound: tcp.ACK, ttl: ttl, ipid: ipid, df: df, tcp: tcp, frame: frame, length: length})
 	}
 	if !found {
-		w.recordLiveLocked(src, dst, wireSegment{at: at, ttl: packetTTL(pkt), tcp: tcp, frame: frame, length: length})
+		w.recordLiveLocked(src, dst, wireSegment{at: at, ttl: ttl, ipid: ipid, df: df, tcp: tcp, frame: frame, length: length})
 	}
 	if found && len(flow.segments) < wireFlowSegments {
-		ttl := packetTTL(pkt)
-		flow.segments = append(flow.segments, wireSegment{at: at, inbound: inbound, ttl: ttl, tcp: tcp, frame: frame, length: length})
+		flow.segments = append(flow.segments, wireSegment{at: at, inbound: inbound, ttl: ttl, ipid: ipid, df: df, tcp: tcp, frame: frame, length: length})
 		if inbound && !tcp.RST && ttl > 0 {
 			w.serverTTL[src] = ttl
 		}
@@ -616,7 +623,7 @@ func wireSide(inbound bool) int {
 
 func (r *packetRecorder) record(s wireSegment) protocol.WirePacket {
 	tcp := s.tcp
-	p := protocol.WirePacket{Inbound: s.inbound, Size: len(tcp.Payload), TTL: int(s.ttl), Window: int(tcp.Window)}
+	p := protocol.WirePacket{Inbound: s.inbound, Size: len(tcp.Payload), TTL: int(s.ttl), Window: int(tcp.Window), IPID: s.ipid, DF: s.df}
 	if !r.last.IsZero() && s.at.After(r.last) {
 		p.Gap = s.at.Sub(r.last)
 	}
@@ -785,6 +792,13 @@ func (w *wireWatch) setPhantom(ttl uint8, force bool) {
 	w.mu.Lock()
 	w.phantomTTL, w.phantomForce = ttl, force
 	w.mu.Unlock()
+}
+
+func (w *wireWatch) hasInjector() bool {
+	w.mu.Lock()
+	ok := w.inject != nil
+	w.mu.Unlock()
+	return ok
 }
 
 func (w *wireWatch) injectPhantomLocked(pkt gopacket.Packet, tcp *layers.TCP) {
@@ -1038,7 +1052,8 @@ func PcapDials(path, server string) ([]protocol.PolicyDial, error) {
 		if !ok || len(fl.segs) >= wireFlowSegments {
 			continue
 		}
-		fl.segs = append(fl.segs, wireSegment{at: ci.Timestamp, inbound: inbound, ttl: packetTTL(pkt), tcp: tcp})
+		pttl, pipid, pdf := packetIPMeta(pkt)
+		fl.segs = append(fl.segs, wireSegment{at: ci.Timestamp, inbound: inbound, ttl: pttl, ipid: pipid, df: pdf, tcp: tcp})
 	}
 	for _, fl := range flows {
 		done = append(done, fl)

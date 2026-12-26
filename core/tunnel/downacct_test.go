@@ -25,6 +25,12 @@ func TestTransportModeFollowsWhatWorksAfterAFreeze(t *testing.T) {
 		t.Fatalf("before any freeze connections are reused, got %s", got)
 	}
 	s.sawVolumeFreeze(network)
+	if got := s.pick(network, true, true); got != modeReuse {
+		t.Fatalf("a single freeze must not immediately disable reuse, got %s", got)
+	}
+	for range modeFreezeQuorum - 1 {
+		s.sawVolumeFreeze(network)
+	}
 	reward := map[transportMode]float64{modeCap: 0.2, modePrewarm: 0.9, modeMux: 0.5}
 	play := func(rounds int) map[transportMode]int {
 		picks := map[transportMode]int{}

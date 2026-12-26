@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -141,8 +142,10 @@ func (s *Server) dialTarget(dialer proxy.Dialer, network, host string, port uint
 		return dial(addr)
 	}
 	var lastErr error
-	for _, ip := range preferIPv6(ips) {
-		conn, derr := dial(net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+		for _, ip := range preferIPv4(ips) {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 4*time.Second)
+		conn, derr := s.direct.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+		attemptCancel()
 		if derr == nil {
 			return conn, nil
 		}
@@ -151,15 +154,15 @@ func (s *Server) dialTarget(dialer proxy.Dialer, network, host string, port uint
 	return nil, lastErr
 }
 
-func preferIPv6(ips []net.IP) []net.IP {
+func preferIPv4(ips []net.IP) []net.IP {
 	out := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if ip.To4() == nil {
+		if ip.To4() != nil {
 			out = append(out, ip)
 		}
 	}
 	for _, ip := range ips {
-		if ip.To4() != nil {
+		if ip.To4() == nil {
 			out = append(out, ip)
 		}
 	}
@@ -179,6 +182,8 @@ type Server struct {
 	log   *logger.Logger
 	mu    sync.RWMutex
 	flows *flowTable
+	swarm *protocol.SwarmHub
+	ota   *protocol.OTAStore
 }
 
 type copyResult struct {
@@ -200,6 +205,15 @@ func New(cfg *Config) (*Server, error) {
 		config: cfg,
 		log:    logger.Module("relay"),
 		flows:  newFlowTable(),
+		swarm:  protocol.NewSwarmHub(),
+		ota:    protocol.NewOTAStore(),
+	}
+	if otaPath := strings.TrimSpace(os.Getenv("WHISPERA_OTA_WEIGHTS")); otaPath != "" {
+		if v, err := s.ota.LoadFile(otaPath, protocol.OTAPublicKey()); err != nil {
+			s.log.Warn("OTA weights load failed (%s): %v", otaPath, err)
+		} else if v > 0 {
+			s.log.Info("OTA weights loaded: version %d (%s)", v, otaPath)
+		}
 	}
 
 	s.direct = cfg.TargetGuard.Dialer()
@@ -484,6 +498,9 @@ func (h *muxHandler) serveStream(stream net.Conn, dest singM.Socksaddr) {
 	if tc, ok := target.(*net.TCPConn); ok {
 		tc.SetKeepAlive(true)
 		tc.SetKeepAlivePeriod(45 * time.Second)
+	} else if uc, ok := target.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(1 << 20)
+		_ = uc.SetWriteBuffer(1 << 20)
 	}
 
 	resCh := make(chan copyResult, 2)
@@ -646,8 +663,10 @@ func (s *Server) relayTCP(stream, target net.Conn, resCh chan copyResult, downDo
 	} else {
 		n, err = buf.Copy(buf.NewReader(target), buf.NewWriter(stream))
 	}
-	if tc, ok := stream.(*net.TCPConn); ok {
-		tc.CloseWrite()
+	if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	} else if downDone == nil {
+		_ = stream.Close()
 	}
 	if downDone != nil && err == nil {
 		downDone()
@@ -662,6 +681,8 @@ type proxyStreamHeader struct {
 	torrent    bool
 	migratable bool
 	resume     bool
+	swarmSync  bool
+	otaFetch   bool
 	token      []byte
 	addr       string
 	port       uint16
@@ -714,6 +735,12 @@ func readProxyStreamHeader(stream net.Conn, wait time.Duration) (proxyStreamHead
 	}
 	raw := hdr[0]
 	addrLen := binary.BigEndian.Uint16(hdr[1:3])
+	if raw == protocol.ProtoSwarmSync && addrLen == 0 {
+		return proxyStreamHeader{proto: raw, swarmSync: true}, true
+	}
+	if raw == protocol.ProtoOTAFetch && addrLen == 0 {
+		return proxyStreamHeader{proto: raw, otaFetch: true}, true
+	}
 	proto, migrate := streamProto(raw)
 
 	if migrate && addrLen == 0 {
@@ -806,6 +833,14 @@ func (s *Server) handleProxyStream(tunnelID uint64, user, clientID string, strea
 	if !ok {
 		return false
 	}
+	if h.swarmSync {
+		s.handleSwarmSync(clientID, stream)
+		return false
+	}
+	if h.otaFetch {
+		s.handleOTAFetch(stream)
+		return false
+	}
 	if h.torrent && onTorrent != nil {
 		onTorrent()
 	}
@@ -859,6 +894,9 @@ func (s *Server) handleProxyStream(tunnelID uint64, user, clientID string, strea
 	if tcpTarget, ok := target.(*net.TCPConn); ok {
 		tcpTarget.SetKeepAlive(true)
 		tcpTarget.SetKeepAlivePeriod(45 * time.Second)
+	} else if udpTarget, ok := target.(*net.UDPConn); ok {
+		_ = udpTarget.SetReadBuffer(1 << 20)
+		_ = udpTarget.SetWriteBuffer(1 << 20)
 	}
 
 	if h.migratable && h.keepAlive && network == "tcp" {

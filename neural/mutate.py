@@ -99,13 +99,48 @@ def select_fit_dtype(torch, device):
 
 def torch_net(torch, cfg):
     nn = torch.nn
-    E, heads, H = cfg['embd'], cfg['heads'], cfg['hidden_scale'] * cfg['embd']
+    E, heads, H, HH = cfg['embd'], cfg['heads'], cfg['hidden_scale'] * cfg['embd'], cfg['head_hidden']
+    CC, CK = cfg['conv_ch'], cfg['conv_kernel']
+    GAD = cfg['gen_action_dim']
+    SAD = cfg.get('sig_action_dim', 7)
     shapes = {
         'arm': (cfg['arms'], E), 'win': (E, len(cfg['arm_features'][0])), 'outcome': (cfg['outcomes'], E),
         'wire': (E, cfg['wire_dims']), 'meas': (E, cfg['meas_dims']), 'gap_in': (E, 1), 'slow_in': (E, 1),
         'gap_query': (E, 1), 'chain_query': (E, cfg['chain_dims']), 'bos_in': (1, E), 'wpe': (cfg['block'], E), 'recent': (1, cfg['recent_dims']),
-        'clock': (E, cfg['clock_dims']), 'clock_query': (E, cfg['clock_dims']),
+        'clock': (E, cfg['clock_dims']), 'clock_query': (E, cfg['clock_dims']), 'hour_query': (E, cfg['hour_dims']), 'net_query': (E, cfg['net_dims']),
         'check': (1, E), 'check_bias': (1, 1),
+        'gene_in': (E, cfg['gene_feat_dim']),
+        'conv_w': (CC, CK * cfg['packet_dims']),
+        'conv_b': (1, CC),
+        'diag_h_ctx': (HH, E),
+        'diag_h_pkt': (HH, 4 * cfg['packet_layers'] * cfg['packet_hidden']),
+        'diag_h_bias': (1, HH),
+        'diag_ctx': (cfg['diag_classes'], HH),
+        'diag_bias': (1, cfg['diag_classes']),
+        'mode_h': (HH, E),
+        'mode_h_bias': (1, HH),
+        'cap_w': (cfg['cap_dims'], HH),
+        'cap_bias': (1, cfg['cap_dims']),
+        'mode_w': (cfg['mode_dims'], HH),
+        'mode_bias': (1, cfg['mode_dims']),
+        'shift_w': (cfg['shift_dims'], HH),
+        'shift_bias': (1, cfg['shift_dims']),
+        'ctrl_h': (HH, E),
+        'ctrl_h_bias': (1, HH),
+        'shape_w': (cfg['shape_dims'], HH),
+        'shape_bias': (1, cfg['shape_dims']),
+        'thr_w': (cfg['thr_dims'], HH),
+        'thr_bias': (1, cfg['thr_dims']),
+        'camo_w': (cfg['camo_dims'], HH),
+        'camo_bias': (1, cfg['camo_dims']),
+        'gen_h': (HH, E),
+        'gen_h_bias': (1, HH),
+        'gen_w': (GAD, HH),
+        'gen_bias': (1, GAD),
+        'sig_h': (HH, E),
+        'sig_h_bias': (1, HH),
+        'sig_w': (SAD, HH),
+        'sig_bias': (1, SAD),
     }
     for l in range(cfg['layers']):
         for name, shape in (('wq', (E, E)), ('wk', (E, E)), ('wv', (E, E)), ('wo', (E, E)), ('fc1', (H, E)), ('fc2', (E, H))):
@@ -115,7 +150,7 @@ def torch_net(torch, cfg):
     shapes['pkt_tail'] = (E, 2 * PL * PH)
     for l in range(PL):
         for d in ('f', 'b'):
-            width = cfg['packet_dims'] if l == 0 else 2 * PH
+            width = CC if l == 0 else 2 * PH
             for name, shape in (('ih', (3 * PH, width)), ('hh', (3 * PH, PH)), ('bih', (1, 3 * PH)), ('bhh', (1, 3 * PH))):
                 shapes['gru.%d.%s.%s' % (l, d, name)] = shape
     for l in range(PL):
@@ -125,12 +160,14 @@ def torch_net(torch, cfg):
                 shapes['dec.%d.%s.%s' % (l, d, name)] = shape
     from torch.func import functional_call
     grus = {
-        'gru': nn.GRU(cfg['packet_dims'], PH, PL, batch_first=True, bidirectional=True),
+        'gru': nn.GRU(CC, PH, PL, batch_first=True, bidirectional=True),
         'dec': nn.GRU(2 * PL * PH, PH, PL, batch_first=True, bidirectional=True),
     }
     V = 2 * cfg['rec_buckets']
+    D_PKT = cfg['packet_dims']
     shapes.update({'rec.w1': (PH, 2 * PH), 'rec.b1': (1, PH), 'rec.w2': (V, PH), 'rec.b2': (1, V)})
     shapes.update({'aux.w': (cfg['outcomes'], 2 * PL * PH), 'aux.b': (1, cfg['outcomes'])})
+    shapes.update({'mpm.mask': (1, D_PKT), 'mpm.w1': (2 * PH, 2 * PH), 'mpm.b1': (1, 2 * PH), 'mpm.w2': (D_PKT, 2 * PH), 'mpm.b2': (1, D_PKT)})
 
     class PolicyNet(nn.Module):
         def __init__(self):
@@ -149,13 +186,50 @@ def torch_net(torch, cfg):
                 self.index[name] = len(self.w)
                 self.w.append(nn.Parameter(start))
             self.register_buffer('feat', torch.tensor(cfg['arm_features']))
+            self.register_buffer('arm_gene_feat', torch.tensor(cfg['arm_gene_features']))
+            self.register_buffer('gene_bank_feat', torch.tensor(cfg['gene_bank_features']))
+            self.register_buffer('gene_bank_aff', torch.tensor(cfg['gene_bank_affinity']))
             self.cfg = cfg
             self.drop = nn.Dropout(cfg['dropout'])
             self.rec_weight = 0.0
             self.rec = torch.zeros(())
             self.aux_weight = 0.0
+            self.diag_weight = 0.0
+            self.cap_weight = 0.0
+            self.shape_weight = 0.0
+            self.gene_weight = 0.0
+            self.thr_weight = 0.0
+            self.mode_weight = 0.0
+            self.shift_weight = 0.0
+            self.camo_weight = 0.0
+            self.gen_rl_weight = 0.0
+            self.sig_adv_weight = 0.0
+            self.mpm_weight = 0.0
             self.moddrop = 0.0
             self.aux = torch.zeros(())
+            self.mpm = torch.zeros(())
+            # Adversarial Signature-DPI Discriminator (training-only, never exported to Go):
+            # tries to distinguish static/insufficiently-polymorphic tunnel actions from
+            # regime-appropriate polymorphic camouflage under active DPI.
+            self.sig_disc = nn.Sequential(
+                nn.Linear(SAD + cfg['diag_classes'] + 2, 32),
+                nn.ReLU(),
+                nn.Linear(32, 1),
+            )
+            # Regime target matrix for the 7 polymorphic anti-signature controls:
+            # [split_jitter, pause_jitter, pad_jitter, ja4_rotate, opening_mask, sni_blend, decoy]
+            # Indexed by CensorClass: 0=none, 1=stateless_sni, 2=big_hello, 3=fingerprint,
+            #                         4=burst_freeze, 5=volume_cap, 6=frag_detect, 7=voice_timing
+            self.register_buffer('sig_targets', torch.tensor([
+                [0.08, 0.08, 0.08, 0.12, 0.08, 0.18, 0.05],  # 0: clean (low overhead)
+                [0.82, 0.75, 0.65, 0.72, 0.35, 0.55, 0.20],  # 1: stateless_sni
+                [0.60, 0.50, 0.10, 0.75, 0.40, 0.60, 0.15],  # 2: big_hello (avoid pad bloat)
+                [0.65, 0.55, 0.85, 0.92, 0.78, 0.92, 0.40],  # 3: fingerprint / JA4 DPI
+                [0.45, 0.45, 0.50, 0.65, 0.90, 0.92, 0.80],  # 4: burst_freeze
+                [0.45, 0.45, 0.50, 0.65, 0.92, 0.95, 0.85],  # 5: volume_cap
+                [0.88, 0.82, 0.75, 0.80, 0.55, 0.70, 0.30],  # 6: frag_detect (bypass signature!)
+                [0.50, 0.55, 0.50, 0.70, 0.90, 0.95, 0.88],  # 7: voice_timing / statistical DPI
+            ]))
 
         def P(self, name):
             return self.w[self.index[name]]
@@ -207,6 +281,27 @@ def torch_net(torch, cfg):
             weight = (1 / torch.bincount(y, minlength=cfg['outcomes']).to(per.dtype).clamp(min=1))[y]
             return (per * weight).sum() / weight.sum()
 
+        def conv1d_packets(self, seqs):
+            N, T, D = seqs.shape
+            z = seqs.new_zeros(N, 1, D)
+            left = torch.cat([z, seqs[:, :-1, :]], dim=1)
+            right = torch.cat([seqs[:, 1:, :], z], dim=1)
+            win = torch.cat([left, seqs, right], dim=-1)
+            return torch.relu(win @ self.P('conv_w').T + self.P('conv_b')[0])
+
+        def masked_packet_loss(self, seqs, lens):
+            N, T, D = seqs.shape
+            valid_pos = torch.arange(T, device=seqs.device).unsqueeze(0) < lens.unsqueeze(1)
+            masked = valid_pos & (torch.rand(N, T, device=seqs.device) < 0.25)
+            if not masked.any():
+                return seqs.new_zeros(())
+            corrupted = torch.where(masked.unsqueeze(-1), self.P('mpm.mask')[0].expand_as(seqs), seqs)
+            conv = self.conv1d_packets(corrupted)
+            _, out = self.gru_stack('gru', conv, lens)
+            h = torch.relu(out @ self.P('mpm.w1').T + self.P('mpm.b1')[0])
+            pred = h @ self.P('mpm.w2').T + self.P('mpm.b2')[0]
+            return nn.functional.smooth_l1_loss(pred[masked], seqs[masked], beta=0.1)
+
         def packets(self, pool, rows, restore=False):
             uniq, inverse = torch.unique(rows, return_inverse=True)
             lens = pool.table.len[uniq]
@@ -215,10 +310,14 @@ def torch_net(torch, cfg):
             if full.any():
                 kept = lens[full]
                 seqs = pool.table.seq[uniq[full], :int(kept.max().item())]
-                finals, _ = self.gru_stack('gru', seqs, kept)
+                conv = self.conv1d_packets(seqs)
+                finals, _ = self.gru_stack('gru', conv, kept)
                 enc = enc.index_put((full.nonzero(as_tuple=True)[0],), finals)
-                if restore and self.training and self.rec_weight > 0:
-                    self.rec = self.reconstruction(seqs, kept, finals)
+                if restore and self.training:
+                    if self.rec_weight > 0:
+                        self.rec = self.reconstruction(seqs, kept, finals)
+                    if self.mpm_weight > 0:
+                        self.mpm = self.masked_packet_loss(seqs, kept)
             return enc[inverse]
 
         def drop_modalities(self, pk, tail, meas, chain):
@@ -237,6 +336,7 @@ def torch_net(torch, cfg):
             zero = self.P('check_bias').new_zeros(())
             self.rec = zero
             self.aux = zero
+            self.mpm = zero
             pk = self.packets(pool, pool.pkt[tok], restore=True)
             tail = self.packets(pool, pool.tail[tok])
             if self.training and self.aux_weight > 0:
@@ -263,10 +363,32 @@ def torch_net(torch, cfg):
                 mid = x + self.drop(o @ self.P('%d.wo' % l).T)
                 x = mid + self.drop(torch.relu(self.norm(mid) @ self.P('%d.fc1' % l).T) @ self.P('%d.fc2' % l).T)
             x = self.norm(x)
-            query = x + qgap.unsqueeze(-1) * self.P('gap_query')[:, 0] + pool.clock[tgt] @ self.P('clock_query').T + chain @ self.P('chain_query').T
+            query = (x + qgap.unsqueeze(-1) * self.P('gap_query')[:, 0]
+                     + pool.clock[tgt] @ self.P('clock_query').T
+                     + chain @ self.P('chain_query').T
+                     + pool.hour[tgt] @ self.P('hour_query').T
+                     + pool.net[tgt] @ self.P('net_query').T)
             base = (query * arms[pool.arm[tgt]]).sum(-1)
             hazard = pool.recent[tgt] @ torch.logaddexp(self.P('recent')[0], zero)
-            return nn.functional.logsigmoid(base) - hazard, query @ self.P('check')[0] + self.P('check_bias')[0, 0]
+            check = query @ self.P('check')[0] + self.P('check_bias')[0, 0]
+            pkt_cat = torch.cat([pk, tail], dim=-1)
+            h_diag = torch.relu(query @ self.P('diag_h_ctx').T + pkt_cat @ self.P('diag_h_pkt').T + self.P('diag_h_bias')[0])
+            diag_logits = h_diag @ self.P('diag_ctx').T + self.P('diag_bias')[0]
+            h_mode = torch.relu(query @ self.P('mode_h').T + self.P('mode_h_bias')[0])
+            cap_logits = h_mode @ self.P('cap_w').T + self.P('cap_bias')[0]
+            mode_logits = h_mode @ self.P('mode_w').T + self.P('mode_bias')[0]
+            shift_logits = (h_mode @ self.P('shift_w').T + self.P('shift_bias')[0]).squeeze(-1)
+            h_ctrl = torch.relu(query @ self.P('ctrl_h').T + self.P('ctrl_h_bias')[0])
+            shape_logits = h_ctrl @ self.P('shape_w').T + self.P('shape_bias')[0]
+            thr_logits = h_ctrl @ self.P('thr_w').T + self.P('thr_bias')[0]
+            camo_logits = h_ctrl @ self.P('camo_w').T + self.P('camo_bias')[0]
+            h_gen = torch.relu(query @ self.P('gen_h').T + self.P('gen_h_bias')[0])
+            gen_logits = h_gen @ self.P('gen_w').T + self.P('gen_bias')[0]
+            h_sig = torch.relu(query @ self.P('sig_h').T + self.P('sig_h_bias')[0])
+            sig_logits = h_sig @ self.P('sig_w').T + self.P('sig_bias')[0]
+            arm_genes = self.arm_gene_feat @ self.P('gene_in').T
+            gene_logits = (query * arm_genes[pool.arm[tgt]]).sum(-1)
+            return nn.functional.logsigmoid(base) - hazard, check, diag_logits, cap_logits, shape_logits, gene_logits, thr_logits, mode_logits, shift_logits, camo_logits, gen_logits, sig_logits, query
 
     return PolicyNet()
 
@@ -297,7 +419,9 @@ class TorchPool:
         pkt = []
         chain = []
         tail = []
-        arm, outcome, wire, gap, slow, meas, recent, clock = [], [], [], [], [], [], [], []
+        arm, outcome, wire, gap, slow, meas, recent, clock, hour, net_feat = [], [], [], [], [], [], [], [], [], []
+        diag, cap_active, cap_target, shape_target, thr_active, gp_target = [], [], [], [], [], []
+        mode_target, quic_target, shift_target, camo_target = [], [], [], []
         self.spans = []
         for d in docs:
             n = len(d['arm'])
@@ -313,6 +437,18 @@ class TorchPool:
             chain += d.get('chain') or [[0.0, 1.0]] * n
             recent += d['recent']
             clock += d['clock']
+            hour += d.get('hour') or [[0.0] * cfg['hour_dims']] * n
+            net_feat += d.get('net') or [[0.0] * cfg['net_dims']] * n
+            diag += d.get('diag') or [-1] * n
+            cap_active += d.get('cap_active') or [-1.0] * n
+            cap_target += d.get('cap_target') or [-1.0] * n
+            shape_target += d.get('shape_target') or [[-1.0] * cfg['shape_dims']] * n
+            thr_active += d.get('thr_active') or [-1.0] * n
+            gp_target += d.get('goodput_target') or [-1.0] * n
+            mode_target += d.get('mode_target') or [-1] * n
+            quic_target += d.get('quic_target') or [-1.0] * n
+            shift_target += d.get('shift_target') or [-1.0] * n
+            camo_target += d.get('camo_target') or [[-1.0] * cfg['camo_dims']] * n
         self.pad = len(arm)
         self.gap = torch.tensor(gap + [0.0])
         self.arm = torch.tensor(arm + [0], dtype=torch.long)
@@ -325,6 +461,18 @@ class TorchPool:
         self.chain = torch.tensor(chain + [[0.0, 1.0]])
         self.recent = torch.tensor(recent + [[0.0] * cfg['recent_dims']])
         self.clock = torch.tensor(clock + [[0.0] * cfg['clock_dims']])
+        self.hour = torch.tensor(hour + [[0.0] * cfg['hour_dims']])
+        self.net = torch.tensor(net_feat + [[0.0] * cfg['net_dims']])
+        self.diag = torch.tensor(diag + [-1], dtype=torch.long)
+        self.cap_active = torch.tensor(cap_active + [-1.0])
+        self.cap_target = torch.tensor(cap_target + [-1.0])
+        self.shape_target = torch.tensor(shape_target + [[-1.0] * cfg['shape_dims']])
+        self.thr_active = torch.tensor(thr_active + [-1.0])
+        self.gp_target = torch.tensor(gp_target + [-1.0])
+        self.mode_target = torch.tensor(mode_target + [-1], dtype=torch.long)
+        self.quic_target = torch.tensor(quic_target + [-1.0])
+        self.shift_target = torch.tensor(shift_target + [-1.0])
+        self.camo_target = torch.tensor(camo_target + [[-1.0] * cfg['camo_dims']])
         self.alive = (self.outcome == 0).to(self.slow.dtype)
 
 
@@ -353,12 +501,9 @@ def torch_log1mexp(torch, x):
 
 
 def torch_window_loss(torch, net, pool, windows, block, cfg):
-    """SelectiveNet (Geifman & El-Yaniv, ICML 2019): the check head g learns
-    which predictions to trust; risk is counted on what g trusts, a quadratic
-    penalty holds its coverage at sel_coverage, and the survival head also
-    trains on every dial as the auxiliary loss."""
+    nn = torch.nn
     tok, bos, tok_gap, tgt, qgap, valid = torch_windows(torch, pool, windows, block)
-    log_alive, check = net(pool, tok, bos, tok_gap, tgt, qgap)
+    log_alive, check, diag_logits, cap_logits, shape_logits, gene_logits, thr_logits, mode_logits, shift_logits, camo_logits, gen_logits, sig_logits, query = net(pool, tok, bos, tok_gap, tgt, qgap)
     mask = valid.to(log_alive.dtype)
     log_alive = log_alive.clamp(max=-torch.finfo(log_alive.dtype).eps)
     alive = pool.alive[tgt]
@@ -368,27 +513,233 @@ def torch_window_loss(torch, net, pool, windows, block, cfg):
     coverage = g.sum() / mask.sum()
     risk = (per * g).sum() / g.sum()
     selective = risk + cfg['sel_lambda'] * torch.clamp(cfg['sel_coverage'] - coverage, min=0) ** 2
-    return cfg['sel_alpha'] * selective + (1 - cfg['sel_alpha']) * aux + net.rec_weight * net.rec + net.aux_weight * net.aux
+    total = cfg['sel_alpha'] * selective + (1 - cfg['sel_alpha']) * aux + net.rec_weight * net.rec + net.aux_weight * net.aux + net.mpm_weight * net.mpm
+    if net.diag_weight > 0:
+        dy = pool.diag[tgt]
+        dm = valid & (dy >= 0)
+        if dm.any():
+            y_d = dy[dm]
+            ce = nn.functional.cross_entropy(diag_logits[dm], y_d, reduction='none')
+            w_d = (1 / torch.bincount(y_d, minlength=cfg['diag_classes']).to(ce.dtype).clamp(min=1))[y_d]
+            total = total + net.diag_weight * ((ce * w_d).sum() / w_d.sum())
+    if net.cap_weight > 0:
+        ca = pool.cap_active[tgt]
+        ma = valid & (ca >= 0)
+        cap_loss = log_alive.new_zeros(())
+        if ma.any():
+            cap_loss = cap_loss + nn.functional.binary_cross_entropy_with_logits(cap_logits[..., 0][ma], ca[ma])
+        ct = pool.cap_target[tgt]
+        mt = valid & (ct >= 0)
+        if mt.any():
+            cap_loss = cap_loss + 2.0 * nn.functional.smooth_l1_loss(torch.sigmoid(cap_logits[..., 1][mt]), ct[mt], beta=0.1)
+        total = total + net.cap_weight * cap_loss
+    if net.shape_weight > 0:
+        st = pool.shape_target[tgt]
+        ms = valid & (st[..., 0] >= 0)
+        if ms.any():
+            sl = shape_logits[ms]
+            sy = st[ms]
+            sh_loss = (nn.functional.binary_cross_entropy_with_logits(sl[:, 0], sy[:, 0])
+                       + nn.functional.binary_cross_entropy_with_logits(sl[:, 1], sy[:, 1])
+                       + nn.functional.smooth_l1_loss(torch.sigmoid(sl[:, 2]), sy[:, 2], beta=0.1)) / 3.0
+            total = total + net.shape_weight * sh_loss
+    if net.gene_weight > 0:
+        g_loss = nn.functional.binary_cross_entropy_with_logits(gene_logits[valid], alive[valid])
+        dy = pool.diag[tgt]
+        dm = valid & (dy >= 0)
+        if dm.any():
+            bank_vecs = net.gene_bank_feat @ net.P('gene_in').T
+            bank_logits = query[dm] @ bank_vecs.T
+            bank_targets = net.gene_bank_aff[dy[dm]]
+            g_loss = 0.5 * g_loss + 0.5 * nn.functional.binary_cross_entropy_with_logits(bank_logits, bank_targets)
+        total = total + net.gene_weight * g_loss
+    if net.thr_weight > 0:
+        ta = pool.thr_active[tgt]
+        mta = valid & (ta >= 0)
+        thr_loss = log_alive.new_zeros(())
+        if mta.any():
+            thr_loss = thr_loss + nn.functional.binary_cross_entropy_with_logits(thr_logits[..., 0][mta], ta[mta])
+        gp = pool.gp_target[tgt]
+        mgp = valid & (gp >= 0)
+        if mgp.any():
+            thr_loss = thr_loss + 2.0 * nn.functional.smooth_l1_loss(torch.sigmoid(thr_logits[..., 1][mgp]), gp[mgp], beta=0.1)
+        total = total + net.thr_weight * thr_loss
+    if net.mode_weight > 0:
+        mc = cfg['mode_classes']
+        my = pool.mode_target[tgt]
+        mm = valid & (my >= 0)
+        mode_loss = log_alive.new_zeros(())
+        if mm.any():
+            ym = my[mm]
+            ce = nn.functional.cross_entropy(mode_logits[..., :mc][mm], ym, reduction='none')
+            wm = (1 / torch.bincount(ym, minlength=mc).to(ce.dtype).clamp(min=1))[ym]
+            mode_loss = mode_loss + (ce * wm).sum() / wm.sum()
+        qy = pool.quic_target[tgt]
+        mq = valid & (qy >= 0)
+        if mq.any():
+            mode_loss = mode_loss + nn.functional.binary_cross_entropy_with_logits(mode_logits[..., mc][mq], qy[mq])
+        total = total + net.mode_weight * mode_loss
+    if net.shift_weight > 0:
+        sy = pool.shift_target[tgt]
+        ms = valid & (sy >= 0)
+        if ms.any():
+            total = total + net.shift_weight * nn.functional.binary_cross_entropy_with_logits(shift_logits[ms], sy[ms])
+    if net.camo_weight > 0:
+        cy = pool.camo_target[tgt]
+        mc = valid & (cy[..., 0] >= 0)
+        if mc.any():
+            total = total + net.camo_weight * nn.functional.smooth_l1_loss(torch.sigmoid(camo_logits[mc]), cy[mc], beta=0.1)
+    if net.gen_rl_weight > 0 and valid.any():
+        # Offline-RL Advantage-Weighted Regression for Generative Bypass Policy:
+        # Reward = survival - overhead - slowness; trains factorized action head + value head.
+        presets = cfg['gene_feat_dim'] - 13
+        gf = net.arm_gene_feat[pool.arm[tgt]][valid]
+        gl = gen_logits[valid]
+        al = alive[valid]
+        sl = pool.slow[tgt][valid]
+        rec_norm = gf[:, presets]
+        drop_pq = gf[:, presets + 1]
+        sm_tgt = gf[:, presets + 2:presets + 5].argmax(dim=-1)
+        sp_tgt = gf[:, presets + 5:presets + 10].argmax(dim=-1)
+        pause_tgt = gf[:, presets + 10]
+        drop_ech = gf[:, presets + 11]
+        pad_mss = gf[:, presets + 12]
+        rec_cls = torch.round(torch.pow(4.0, rec_norm) - 1.0).long().clamp(0, 3)
+
+        overhead = 0.4 * rec_norm + 0.3 * pad_mss + 0.3 * pause_tgt
+        reward = (al - 0.12 * overhead - 0.08 * sl).clamp(0.0, 1.0)
+        val_pred = torch.sigmoid(gl[:, 16])
+        v_loss = nn.functional.smooth_l1_loss(val_pred, reward, beta=0.1)
+        adv = (reward - val_pred.detach()).clamp(-1.0, 1.0)
+        awr_w = torch.exp(2.0 * adv)
+        awr_w = awr_w / awr_w.mean().clamp(min=1e-6)
+
+        act_loss = (
+            nn.functional.cross_entropy(gl[:, 0:3], sm_tgt, reduction='none')
+            + nn.functional.cross_entropy(gl[:, 3:8], sp_tgt, reduction='none')
+            + nn.functional.cross_entropy(gl[:, 8:12], rec_cls, reduction='none')
+            + nn.functional.smooth_l1_loss(torch.sigmoid(gl[:, 12]), pause_tgt, reduction='none', beta=0.1)
+            + nn.functional.binary_cross_entropy_with_logits(gl[:, 13], drop_pq, reduction='none')
+            + nn.functional.binary_cross_entropy_with_logits(gl[:, 14], drop_ech, reduction='none')
+            + nn.functional.binary_cross_entropy_with_logits(gl[:, 15], pad_mss, reduction='none')
+        ) / 7.0
+        rl_loss = v_loss + (act_loss * awr_w).mean()
+
+        # Also supervise full archetype actions (TCP/Mixed split, MidSNI/MSSCross, Pause, DropECH)
+        # using the best-affinity archetype per known censor diagnosis.
+        dy = pool.diag[tgt]
+        dm = valid & (dy >= 0)
+        if dm.any():
+            gl_d = gen_logits[dm]
+            aff = net.gene_bank_aff[dy[dm]]
+            best_idx = aff.argmax(dim=-1)
+            bg = net.gene_bank_feat[best_idx]
+            b_rec = torch.round(torch.pow(4.0, bg[:, presets]) - 1.0).long().clamp(0, 3)
+            b_sm = bg[:, presets + 2:presets + 5].argmax(dim=-1)
+            b_sp = bg[:, presets + 5:presets + 10].argmax(dim=-1)
+            bank_act_loss = (
+                nn.functional.cross_entropy(gl_d[:, 0:3], b_sm)
+                + nn.functional.cross_entropy(gl_d[:, 3:8], b_sp)
+                + nn.functional.cross_entropy(gl_d[:, 8:12], b_rec)
+                + nn.functional.smooth_l1_loss(torch.sigmoid(gl_d[:, 12]), bg[:, presets + 10], beta=0.1)
+                + nn.functional.binary_cross_entropy_with_logits(gl_d[:, 13], bg[:, presets + 1])
+                + nn.functional.binary_cross_entropy_with_logits(gl_d[:, 14], bg[:, presets + 11])
+                + nn.functional.binary_cross_entropy_with_logits(gl_d[:, 15], bg[:, presets + 12])
+            ) / 7.0
+            rl_loss = 0.5 * rl_loss + 0.5 * bank_act_loss
+        total = total + net.gen_rl_weight * rl_loss
+    if net.sig_adv_weight > 0 and valid.any():
+        # Adversarial Anti-Signature training:
+        # 1) Supervise the 7 polymorphic controls from censor regime + real wire pressure
+        #    (forged resets, live deaths, cap/throttle activation, dead handshakes).
+        # 2) Train an adversarial Signature-DPI discriminator D(cond, sig_probs) to catch
+        #    static/low-polymorphism traffic under DPI, and push sig_head to fool D!
+        sig_probs = torch.sigmoid(sig_logits[valid])
+        dy = pool.diag[tgt][valid]
+        al = alive[valid]
+        w_v = pool.wire[tgt][valid]
+        ca_v = pool.cap_active[tgt][valid].clamp(min=0.0)
+        ta_v = pool.thr_active[tgt][valid].clamp(min=0.0)
+        n_v = sig_probs.shape[0]
+        # Build regime-derived soft target even on unlabeled real traces.
+        has_diag = dy >= 0
+        diag_idx = dy.clamp(min=0, max=net.sig_targets.shape[0] - 1)
+        tgt_labeled = net.sig_targets[diag_idx]
+        # Unlabeled real dial fallback: dead / forged-reset / capped / throttled => elevate polymorphism;
+        # clean alive dial => low overhead.
+        pressure = ((1.0 - al) * 0.75 + (w_v == 1).to(sig_probs.dtype) * 0.45 + 0.50 * ca_v + 0.40 * ta_v).clamp(0.0, 1.0).unsqueeze(-1)
+        clean_row = net.sig_targets[0].unsqueeze(0)
+        dpi_row = net.sig_targets[3].unsqueeze(0)
+        tgt_unlabeled = clean_row + pressure * (dpi_row - clean_row)
+        sig_tgt = torch.where(has_diag.unsqueeze(-1), tgt_labeled, tgt_unlabeled)
+        # Add small stochastic target noise (±0.04) so the head learns smooth continuous responses.
+        if net.training:
+            sig_tgt = (sig_tgt + (torch.rand_like(sig_tgt) - 0.5) * 0.08).clamp(0.02, 0.98)
+        sig_sup_loss = nn.functional.smooth_l1_loss(sig_probs, sig_tgt, beta=0.08)
+
+        # Adversarial DPI Discriminator condition vector: [diag_probs.detach(), 1-alive, pressure]
+        d_cond = torch.cat([
+            torch.softmax(diag_logits[valid].detach(), dim=-1),
+            (1.0 - al).unsqueeze(-1),
+            pressure,
+        ], dim=-1)
+        # Generator wants discriminator to classify polymorphic tunnel as "indistinguishable from real SNI" (label=1).
+        for p in net.sig_disc.parameters():
+            p.requires_grad_(False)
+        gen_fool_logits = net.sig_disc(torch.cat([sig_probs, d_cond], dim=-1)).squeeze(-1)
+        gen_adv_loss = nn.functional.binary_cross_entropy_with_logits(gen_fool_logits, torch.ones_like(gen_fool_logits))
+        for p in net.sig_disc.parameters():
+            p.requires_grad_(True)
+        # Discriminator step: distinguish real-like polymorphic target (1) from static/unmasked (0) & detached generator (0).
+        static_neg = (sig_probs.detach() * 0.25).clamp(0.0, 1.0)
+        d_real = net.sig_disc(torch.cat([sig_tgt.detach(), d_cond], dim=-1)).squeeze(-1)
+        d_fake = net.sig_disc(torch.cat([sig_probs.detach(), d_cond], dim=-1)).squeeze(-1)
+        d_stat = net.sig_disc(torch.cat([static_neg, d_cond], dim=-1)).squeeze(-1)
+        disc_loss = (
+            nn.functional.binary_cross_entropy_with_logits(d_real, torch.ones_like(d_real))
+            + 0.5 * nn.functional.binary_cross_entropy_with_logits(d_fake, torch.zeros_like(d_fake))
+            + 0.5 * nn.functional.binary_cross_entropy_with_logits(d_stat, torch.zeros_like(d_stat))
+        ) * 0.5
+        total = total + net.sig_adv_weight * (0.75 * sig_sup_loss + 0.15 * gen_adv_loss + 0.10 * disc_loss)
+    return total
 
 
-def torch_conditional(torch, net, pool, block, targets=None, chunk=4096, checks=None):
-    """Probability each dial lives, from the dials before it in its doc; the
-    check head's trust in each of those predictions goes to `checks`."""
+def torch_conditional(torch, net, pool, block, targets=None, chunk=4096, checks=None, diags=None, caps=None, shapes=None, genes=None, thrs=None, modes=None, shifts=None, camos=None):
     if targets is None:
         targets = [(row, i) for row, n in pool.spans for i in range(n)]
     out = []
     net.eval()
+    mc = net.cfg['mode_classes']
     with torch.no_grad():
         for c in range(0, len(targets), chunk):
             part = targets[c:c + chunk]
             windows = [(row, max(0, i + 1 - block), i + 1) for row, i in part]
             tok, bos, tok_gap, tgt, qgap, _ = torch_windows(torch, pool, windows, block)
-            log_alive, check = net(pool, tok, bos, tok_gap, tgt, qgap)
+            log_alive, check, diag_logits, cap_logits, shape_logits, gene_logits, thr_logits, mode_logits, shift_logits, camo_logits, _, _, _ = net(pool, tok, bos, tok_gap, tgt, qgap)
             last = torch.tensor([e - s - 1 for _, s, e in windows])
             rows = torch.arange(len(part))
             out += torch.exp(log_alive[rows, last]).tolist()
             if checks is not None:
                 checks += torch.sigmoid(check[rows, last]).tolist()
+            if diags is not None:
+                diags += torch.softmax(diag_logits[rows, last], dim=-1).tolist()
+            if caps is not None:
+                caps += torch.sigmoid(cap_logits[rows, last]).tolist()
+            if shapes is not None:
+                shapes += torch.sigmoid(shape_logits[rows, last]).tolist()
+            if genes is not None:
+                genes += torch.sigmoid(gene_logits[rows, last]).tolist()
+            if thrs is not None:
+                thrs += torch.sigmoid(thr_logits[rows, last]).tolist()
+            if modes is not None:
+                ml = mode_logits[rows, last]
+                mp = torch.softmax(ml[:, :mc], dim=-1)
+                qp = torch.sigmoid(ml[:, mc:mc + 1])
+                modes += torch.cat([mp, qp], dim=-1).tolist()
+            if shifts is not None:
+                shifts += torch.sigmoid(shift_logits[rows, last]).tolist()
+            if camos is not None:
+                camos += torch.sigmoid(camo_logits[rows, last]).tolist()
     return out
 
 
@@ -516,8 +867,38 @@ def torch_fit(torch, cfg, fit, log, table):
     net = torch_net(torch, cfg)
     net.rec_weight = cfg['rec_loss']
     net.aux_weight = cfg['aux_loss']
+    net.diag_weight = cfg.get('diag_loss', 0.0)
+    net.cap_weight = cfg.get('cap_loss', 0.0)
+    net.shape_weight = cfg.get('shape_loss', 0.0)
+    net.gene_weight = cfg.get('gene_loss', 0.0)
+    net.thr_weight = cfg.get('thr_loss', 0.0)
+    net.mode_weight = cfg.get('mode_loss', 0.0)
+    net.shift_weight = cfg.get('shift_loss', 0.0)
+    net.camo_weight = cfg.get('camo_loss', 0.0)
+    net.gen_rl_weight = cfg.get('gen_rl_loss', 0.0)
+    net.sig_adv_weight = cfg.get('sig_adv_loss', 0.0)
+    net.mpm_weight = cfg.get('mpm_loss', 0.0)
     net.moddrop = cfg['moddrop']
     opt = torch_adam(torch, net, cfg)
+
+    # Self-supervised Masked Packet Modeling (MPM) pretraining over all real + simulated packet traces.
+    mpm_steps = int(cfg.get('mpm_pretrain', 0))
+    if mpm_steps > 0 and table.len.numel() > 1:
+        nonempty = (table.len > 2).nonzero(as_tuple=True)[0]
+        if nonempty.numel() > 0:
+            net.train(True)
+            for pstep in range(1, mpm_steps + 1):
+                bs = min(64, int(nonempty.numel()))
+                idx = nonempty[torch.randint(0, nonempty.numel(), (bs,), device=nonempty.device)]
+                lens = table.len[idx]
+                seqs = table.seq[idx, :int(lens.max().item())]
+                mloss = net.masked_packet_loss(seqs, lens)
+                opt.zero_grad()
+                mloss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), cfg['grad_clip'])
+                opt.step()
+                if pstep == 1 or pstep == mpm_steps or pstep % 100 == 0:
+                    log('mpm pretrain step %d/%d: loss %.5f' % (pstep, mpm_steps, mloss.item()))
 
     def val_loss():
         loss = torch_mean_loss(torch, net, val, block)
@@ -559,9 +940,19 @@ def torch_fit(torch, cfg, fit, log, table):
     cpu_table = PacketTable(torch, fit.get('_packets'), cfg)
     test = TorchPool(torch, fit['test'], cfg, cpu_table)
     anchor_loss = {}
-    for lam in fit['anchors']:
-        anchor_loss[repr(lam)] = torch_replay(torch, cfg, best, test, lam, fit['online_every'])
-        log('online replay with anchor %g: %.5f' % (lam, anchor_loss[repr(lam)]))
+    anchors = list(fit['anchors'])
+    if len(anchors) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        torch.set_num_threads(max(1, (os.cpu_count() or 4) // len(anchors)))
+        with ThreadPoolExecutor(max_workers=len(anchors)) as ex:
+            futs = [(lam, ex.submit(torch_replay, torch, cfg, best, test, lam, fit['online_every'])) for lam in anchors]
+            for lam, fut in futs:
+                anchor_loss[repr(lam)] = fut.result()
+                log('online replay with anchor %g: %.5f' % (lam, anchor_loss[repr(lam)]))
+    else:
+        for lam in anchors:
+            anchor_loss[repr(lam)] = torch_replay(torch, cfg, best, test, lam, fit['online_every'])
+            log('online replay with anchor %g: %.5f' % (lam, anchor_loss[repr(lam)]))
     report = {
         'best_step': best_step,
         'val_loss': val_out,
@@ -602,8 +993,9 @@ def torch_serve():
                 pool = TorchPool(torch, req['docs'], cfg, PacketTable(torch, req.get('packets'), cfg))
                 windows = [(row, max(0, n - cfg['block']), n) for row, n in pool.spans]
                 torch_step(torch, net, state['opt'], pool, windows, cfg['block'], state['anchor'], cfg['anchor'])
-                checks = []
-                reply = {'params': net.mats(), 'probe': torch_conditional(torch, net, pool, cfg['block'], checks=checks), 'check': checks}
+                checks, diags, caps, shapes, genes, thrs, modes, shifts, camos = [], [], [], [], [], [], [], [], []
+                probe = torch_conditional(torch, net, pool, cfg['block'], checks=checks, diags=diags, caps=caps, shapes=shapes, genes=genes, thrs=thrs, modes=modes, shifts=shifts, camos=camos)
+                reply = {'params': net.mats(), 'probe': probe, 'check': checks, 'diag': diags, 'cap': caps, 'shape': shapes, 'gene': genes, 'thr': thrs, 'mode': modes, 'shift': shifts, 'camo': camos}
             elif op == 'fit':
                 dev = select_torch_device(torch)
                 if dev.type == 'cuda' and getattr(torch.version, 'hip', None):
@@ -624,9 +1016,10 @@ def torch_serve():
                 verify_net = torch_net(torch, cfg)
                 verify_net.load(params)
                 verify_table = PacketTable(torch, req.get('packets'), cfg)
-                probe = TorchPool(torch, req['docs'], cfg, verify_table)
-                checks = []
-                reply = {'params': params, 'probe': torch_conditional(torch, verify_net, probe, cfg['block'], checks=checks), 'check': checks, 'fit': report}
+                probe_pool = TorchPool(torch, req['docs'], cfg, verify_table)
+                checks, diags, caps, shapes, genes, thrs, modes, shifts, camos = [], [], [], [], [], [], [], [], []
+                probe = torch_conditional(torch, verify_net, probe_pool, cfg['block'], checks=checks, diags=diags, caps=caps, shapes=shapes, genes=genes, thrs=thrs, modes=modes, shifts=shifts, camos=camos)
+                reply = {'params': params, 'probe': probe, 'check': checks, 'diag': diags, 'cap': caps, 'shape': shapes, 'gene': genes, 'thr': thrs, 'mode': modes, 'shift': shifts, 'camo': camos, 'fit': report}
             elif op == 'novelty':
                 torch.set_default_device('cpu')
                 torch.set_default_dtype(torch.float64)

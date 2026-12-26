@@ -6,11 +6,15 @@ import (
 )
 
 func (m *Manager) GetTransport() string {
+	m.connMu.RLock()
+	defer m.connMu.RUnlock()
 	return m.config.Transport
 }
 
 func (m *Manager) SetTransport(transport string) {
+	m.connMu.Lock()
 	m.config.Transport = transport
+	m.connMu.Unlock()
 }
 
 func (m *Manager) SetRateLimit(kbps int) {

@@ -130,15 +130,22 @@ func openTrimmingLog(path string) (*trimmingLog, error) {
 func (t *trimmingLog) reopen(path string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.path == path {
-		return nil
+	if t.path == path && t.f != nil {
+		curInfo, err1 := t.f.Stat()
+		pathInfo, err2 := os.Stat(path)
+		if err1 == nil && err2 == nil && os.SameFile(curInfo, pathInfo) {
+			return nil
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
 	}
-	t.f.Close()
+	if t.f != nil {
+		t.f.Close()
+	}
 	t.f, t.path = f, path
+	t.trimLocked()
 	return nil
 }
 
@@ -239,9 +246,11 @@ func setupLogging() {
 	} else if underSystemd {
 		logWriter = os.Stdout
 	} else {
-		if null, errNull := os.OpenFile(os.DevNull, os.O_WRONLY, 0666); errNull == nil {
-			os.Stdout = null
-			os.Stderr = null
+		if !mobileMode {
+			if null, errNull := os.OpenFile(os.DevNull, os.O_WRONLY, 0666); errNull == nil {
+				os.Stdout = null
+				os.Stderr = null
+			}
 		}
 		logWriter = io.Discard
 	}

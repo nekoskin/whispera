@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -54,11 +55,26 @@ func persistFingerprint(key string, raw []byte) {
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+key+".*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
+	_ = os.Chmod(tmp, 0o600)
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmp, path); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
 }
 
 func LoadCollectDir(dir string) (int, error) {
@@ -81,12 +97,21 @@ func LoadCollectDir(dir string) (int, error) {
 		}
 		bins = append(bins, binEntry{path: filepath.Join(dir, e.Name()), modTime: modTime})
 	}
+	// Load up to maxCollect NEWEST fingerprints (sorted oldest-to-newest within
+	// the newest slice so the freshest browser ClientHello wins liveByFamily
+	// and sits at the tail of the LRU ring).
 	sort.Slice(bins, func(i, j int) bool {
 		if bins[i].modTime != bins[j].modTime {
-			return bins[i].modTime < bins[j].modTime
+			return bins[i].modTime > bins[j].modTime
 		}
-		return bins[i].path < bins[j].path
+		return bins[i].path > bins[j].path
 	})
+	if len(bins) > maxCollect {
+		bins = bins[:maxCollect]
+	}
+	for i, j := 0, len(bins)-1; i < j; i, j = i+1, j-1 {
+		bins[i], bins[j] = bins[j], bins[i]
+	}
 	n := 0
 	for _, b := range bins {
 		data, rerr := os.ReadFile(b.path)

@@ -37,6 +37,10 @@ func (d camoDialer) DialContext(ctx context.Context, network string, dest singM.
 	if err != nil {
 		return nil, err
 	}
+	if tc, ok := protocol.NetConnOf(c).(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(20 * time.Second)
+	}
 	return &muxTransport{Conn: c, m: d.m, opened: time.Now()}, nil
 }
 
@@ -93,6 +97,9 @@ func (m *Manager) notePerFlowWhileRefused() {
 }
 
 func (m *Manager) useStreamMux() bool {
+	if m.config != nil && m.config.EnableHTTPPoll {
+		return true
+	}
 	return !m.muxRefused() && protocol.StreamMuxEnabled()
 }
 
@@ -137,9 +144,14 @@ func (m *Manager) resetStreamMux() {
 	m.smMu.Lock()
 	c := m.smClient
 	m.smClient = nil
+	uc := m.smUDPClient
+	m.smUDPClient = nil
 	m.smMu.Unlock()
 	if c != nil {
 		c.Close()
+	}
+	if uc != nil {
+		uc.Close()
 	}
 }
 
@@ -158,12 +170,33 @@ func (m *Manager) getStreamMuxClient() (*xmux.Client, error) {
 		Logger:         singlog.NOP(),
 		Protocol:       "smux",
 		MaxConnections: streamMuxConnections,
+		MinStreams:     16,
 		Padding:        true,
 	})
 	if err != nil {
 		return nil, err
 	}
 	m.smClient = c
+	return c, nil
+}
+
+func (m *Manager) getStreamMuxUDPClient() (*xmux.Client, error) {
+	m.smMu.Lock()
+	defer m.smMu.Unlock()
+	if m.smUDPClient != nil {
+		return m.smUDPClient, nil
+	}
+	c, err := xmux.NewClient(xmux.Options{
+		Dialer:         camoDialer{m},
+		Logger:         singlog.NOP(),
+		Protocol:       "smux",
+		MaxConnections: 1,
+		Padding:        false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.smUDPClient = c
 	return c, nil
 }
 
@@ -233,6 +266,9 @@ const (
 	modeLatencyWeight = 0.3
 	modeProbeWait     = 1500 * time.Millisecond
 	modeLeaderMargin  = 0.02
+	modeFreezeQuorum  = 3
+	modeFreezeWindow  = time.Minute
+	modeFreezeTTL     = 5 * time.Minute
 
 	prewarmIdle = time.Minute
 	prewarmHold = 125 * time.Second
@@ -263,10 +299,25 @@ type modePlay struct {
 }
 
 type networkModes struct {
-	frozen  bool
-	downCap int64
-	plays   []modePlay
-	leader  transportMode
+	frozen     bool
+	frozenAt   time.Time
+	freezeHits []time.Time
+	downCap    int64
+	plays      []modePlay
+	leader     transportMode
+}
+
+func (n *networkModes) isFrozen(now time.Time) bool {
+	if !n.frozen {
+		return false
+	}
+	if !n.frozenAt.IsZero() && now.Sub(n.frozenAt) >= modeFreezeTTL {
+		n.frozen = false
+		n.frozenAt = time.Time{}
+		n.freezeHits = nil
+		return false
+	}
+	return true
 }
 
 func (n *networkModes) trim(now time.Time) {
@@ -308,10 +359,82 @@ func (s *modeSelector) sawVolumeFreezeAt(network string, freezeDown int64) {
 			n.downCap = learned
 		}
 	}
+	now := time.Now()
+	cut := 0
+	for cut < len(n.freezeHits) && now.Sub(n.freezeHits[cut]) > modeFreezeWindow {
+		cut++
+	}
+	n.freezeHits = append(n.freezeHits[cut:], now)
+	if n.isFrozen(now) {
+		n.frozenAt = now
+		return
+	}
+	if len(n.freezeHits) >= modeFreezeQuorum {
+		n.frozen = true
+		n.frozenAt = now
+		stdlog.Printf("[MODE] %s: freeze confirmed (%d hits in %s, last at %d KB) -> cap %d KB, testing cap / prewarm / mux",
+			network, len(n.freezeHits), modeFreezeWindow, max(freezeDown, 16<<10)>>10, n.downCap>>10)
+	}
+}
+
+// setPreferredDownCap records a recipe's learned downstream cap without
+// forcing modeCap/per-flow storm before an actual volume freeze is observed.
+func (s *modeSelector) setPreferredDownCap(network string, capBytes int64) {
+	if downstreamCapFixed || capBytes <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	learned := safeDownstreamCap(capBytes)
+	if n.downCap == 0 || learned < n.downCap {
+		n.downCap = learned
+	}
+}
+
+func (s *modeSelector) proactiveCap(network string, predictedBytes int64) {
+	if downstreamCapFixed || predictedBytes <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	learned := safeDownstreamCap(predictedBytes)
+	if n.downCap == 0 || learned < n.downCap {
+		n.downCap = learned
+	}
 	if !n.frozen {
 		n.frozen = true
-		stdlog.Printf("[MODE] %s: freeze detected at %d KB -> cap %d KB, testing cap / prewarm / mux",
-			network, max(freezeDown, 16<<10)>>10, n.downCap>>10)
+		n.frozenAt = time.Now()
+		stdlog.Printf("[MODE] %s: predicted freeze at %d KB -> proactive cap %d KB",
+			network, predictedBytes>>10, n.downCap>>10)
+	}
+}
+
+func (s *modeSelector) applyHint(network string, hint protocol.ModeAdvice) {
+	if _, forced := forcedTransportMode(); forced || hint.Confidence < 0.72 || hint.Mode == protocol.ModeReuse {
+		return
+	}
+	var target transportMode
+	switch hint.Mode {
+	case protocol.ModeCap:
+		target = modeCap
+	case protocol.ModePrewarm:
+		target = modePrewarm
+	case protocol.ModeMux:
+		target = modeMux
+	default:
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.networkLocked(network)
+	if len(n.plays) == 0 {
+		n.leader = target
+	}
+	if !n.frozen {
+		n.frozen = true
+		n.frozenAt = time.Now()
 	}
 }
 
@@ -331,7 +454,7 @@ func (s *modeSelector) downCapFor(network string) int64 {
 func (s *modeSelector) volumeFrozen(network string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.networkLocked(network).frozen
+	return s.networkLocked(network).isFrozen(time.Now())
 }
 
 func (s *modeSelector) pick(network string, muxOK, prewarmOK bool) transportMode {
@@ -341,10 +464,11 @@ func (s *modeSelector) pick(network string, muxOK, prewarmOK bool) transportMode
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.networkLocked(network)
-	if !n.frozen {
+	now := time.Now()
+	if !n.isFrozen(now) {
 		return modeReuse
 	}
-	n.trim(time.Now())
+	n.trim(now)
 	var sum, count [transportModes]float64
 	for _, p := range n.plays {
 		sum[p.mode] += p.reward
@@ -391,11 +515,12 @@ func (s *modeSelector) note(network string, mode transportMode, reward float64) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.networkLocked(network)
-	if !n.frozen {
+	now := time.Now()
+	if !n.isFrozen(now) {
 		return
 	}
-	n.plays = append(n.plays, modePlay{mode: mode, reward: reward, at: time.Now()})
-	n.trim(time.Now())
+	n.plays = append(n.plays, modePlay{mode: mode, reward: reward, at: now})
+	n.trim(now)
 }
 
 func (m *Manager) transportFor(proto byte) (string, transportMode) {
@@ -465,6 +590,9 @@ func (c *scoredConn) Read(b []byte) (int, error) {
 func (c *scoredConn) Close() error {
 	c.once.Do(func() {
 		quiet := !c.sawEnd.Load() && time.Since(time.Unix(0, c.lastRead.Load())) >= protocol.StreamStallSilence
+		if quiet && c.mode == modeReuse && c.m.muxLastRead.Load() > 0 && time.Since(time.Unix(0, c.m.muxLastRead.Load())) >= protocol.StreamStallSilence {
+			c.m.resetStreamMux()
+		}
 		c.m.scoreFlow(c.network, c.mode, c.opened, c.firstRead.Load(), quiet, func() bool {
 			stalled := time.Since(time.Unix(0, c.m.muxLastRead.Load())) >= protocol.StreamStallSilence
 			if stalled && c.mode == modeMux {
@@ -511,7 +639,7 @@ func (m *Manager) prewarmLoop() {
 			if dial == nil {
 				break
 			}
-			conn, err := dial(withChainGuard(context.Background(), chainOverflow))
+			conn, err := dial(withChainGuard(m.stopCtx, chainOverflow))
 			if err != nil {
 				if !errors.Is(err, errHelloNoRoom) {
 					m.holdPrewarm()
@@ -660,6 +788,7 @@ func (m *Manager) connectPerFlow(ctx context.Context) error {
 	m.connMu.Lock()
 	m.connectedAt = time.Now()
 	m.connMu.Unlock()
+	m.kickSwarmSync()
 	return nil
 }
 
@@ -707,37 +836,46 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 	if keepAlive && !protocol.MovedOff(ctx) {
 		if c := m.idle.take(m.selector.leversFit(proto == protoUDP)); c != nil {
 			conn, reused = c, true
+		} else if proto == protoUDP {
+			if c := m.idle.take(m.selector.leversFit(false)); c != nil {
+				conn, reused = c, true
+			}
 		}
 	}
 	if conn == nil {
+		m.perFlowDialing.Add(1)
 		c, err := dialWithRetry(dialCtx, dial)
+		m.perFlowDialing.Add(-1)
 		if err != nil {
+			m.noteDirectDialError(err)
 			return nil, fmt.Errorf("direct dial: %w", err)
 		}
+		m.noteDirectDialOK()
 		conn = c
 	}
 
-	raw := protocol.NetConnOf(conn)
-	splice := wantSplice && protocol.SpliceEnabled() && raw != nil && !protocol.FullFrameEnabled()
-
-	hdrProto := proto
-	if keepAlive {
-		hdrProto |= protocol.KeepAliveProtoBit
-	}
-	if splice {
-		hdrProto |= protocol.SpliceProtoBit
-	}
-
-	var flowToken []byte
-	levers, _ := protocol.LeversOf(conn)
-	if keepAlive && !splice && proto != protoUDP && (protocol.MigrateEnabled() || levers.Migrate) {
-		if t, err := protocol.NewFlowToken(); err == nil {
-			flowToken = t
-			hdrProto |= protocol.MigrateProtoBit
+	buildHeader := func(c net.Conn) (net.Conn, bool, []byte, []byte) {
+		r := protocol.NetConnOf(c)
+		sp := wantSplice && protocol.SpliceEnabled() && r != nil && !protocol.FullFrameEnabled()
+		hp := proto
+		if keepAlive {
+			hp |= protocol.KeepAliveProtoBit
 		}
+		if sp {
+			hp |= protocol.SpliceProtoBit
+		}
+		var tok []byte
+		lev, _ := protocol.LeversOf(c)
+		if keepAlive && !sp && proto != protoUDP && (protocol.MigrateEnabled() || lev.Migrate) {
+			if t, err := protocol.NewFlowToken(); err == nil {
+				tok = t
+				hp |= protocol.MigrateProtoBit
+			}
+		}
+		return r, sp, tok, flowHeader(hp, addr, port, tok)
 	}
 
-	header := flowHeader(hdrProto, addr, port, flowToken)
+	raw, splice, flowToken, header := buildHeader(conn)
 	if reused || splice || !protocol.QueueWrite(conn, header) {
 		if _, err := conn.Write(header); err != nil {
 			conn.Close()
@@ -749,8 +887,7 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 				return nil, fmt.Errorf("direct dial: %w", derr)
 			}
 			conn = fresh
-			raw = protocol.NetConnOf(conn)
-			splice = wantSplice && protocol.SpliceEnabled() && raw != nil && !protocol.FullFrameEnabled()
+			raw, splice, flowToken, header = buildHeader(conn)
 			if _, err := conn.Write(header); err != nil {
 				conn.Close()
 				return nil, fmt.Errorf("direct connect header: %w", err)
@@ -763,9 +900,17 @@ func (m *Manager) openStreamPerFlow(ctx context.Context, proto byte, addr string
 	}
 	base := newDecoyLeaveConn(conn)
 	pad := shapeBudgetOf(base)
-	up := protocol.NewFramedConnFilling(base, pad)
-	if levers, ok := protocol.LeversOf(conn); ok {
-		up.ShapeRecords(levers.Shaped)
+	var up *protocol.FramedConn
+	if proto == protoUDP {
+		if tc, ok := protocol.NetConnOf(conn).(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		up = protocol.NewFramedConn(base, pad)
+	} else {
+		up = protocol.NewFramedConnFilling(base, pad)
+		if levers, ok := protocol.LeversOf(conn); ok {
+			m.applyStreamCamo(up, levers)
+		}
 	}
 	down := up
 	stream := &keepAliveStream{Conn: base, up: up, down: down, m: m, base: base, network: network, mode: mode, opened: time.Now()}
@@ -881,11 +1026,11 @@ func (m *Manager) noteFlow() {
 }
 
 func (m *Manager) retryTCP() {
-	m.retryPrimary(context.Background(), &m.overQUIC, "[WARN] a handshake to the server over TCP failed again (%v), so flows stay on QUIC and TCP is tried again after %d more flows")
+	m.retryPrimary(m.stopCtx, &m.overQUIC, "[WARN] a handshake to the server over TCP failed again (%v), so flows stay on QUIC and TCP is tried again after %d more flows")
 }
 
 func (m *Manager) retryIPv4() {
-	m.retryPrimary(withServerIPv6(context.Background(), false), &m.overIPv6, "[WARN] the server's IPv4 address still does not answer (%v), so dials stay on IPv6 and IPv4 is tried again after %d more flows")
+	m.retryPrimary(withServerIPv6(m.stopCtx, false), &m.overIPv6, "[WARN] the server's IPv4 address still does not answer (%v), so dials stay on IPv6 and IPv4 is tried again after %d more flows")
 }
 
 func (m *Manager) noteServerAnswered(overIPv6 bool) {
@@ -1071,15 +1216,20 @@ func (m *Manager) connectStreamMux(ctx context.Context) error {
 }
 
 func (m *Manager) openStreamMux(ctx context.Context, proto byte, addr string, port uint16) (net.Conn, error) {
-	c, err := m.getStreamMuxClient()
+	var (
+		c   *xmux.Client
+		err error
+	)
+	if proto&^protocol.SpliceProtoBit == protoUDP {
+		c, err = m.getStreamMuxUDPClient()
+	} else {
+		c, err = m.getStreamMuxClient()
+	}
 	if err != nil {
 		return nil, err
 	}
 	conn, err := c.DialContext(ctx, "tcp", singM.ParseSocksaddrHostPort(addr, port))
 	if err != nil {
-		if ctx.Err() == nil {
-			m.setError(err)
-		}
 		return nil, fmt.Errorf("stream-mux dial: %w", err)
 	}
 	if _, err := conn.Write([]byte{proto &^ protocol.SpliceProtoBit}); err != nil {
@@ -1096,7 +1246,7 @@ func shapeBudgetOf(c net.Conn) *protocol.ShapeBudget {
 	return protocol.NewShapeBudget()
 }
 
-const streamMuxConnections = 2
+const streamMuxConnections = 4
 
 func (m *Manager) OpenStream(ctx context.Context, proto byte, addr string, port uint16) (net.Conn, error) {
 	m.noteFlow()
@@ -1117,6 +1267,69 @@ func (m *Manager) OpenStream(ctx context.Context, proto byte, addr string, port 
 	return quicConn, nil
 }
 
+const (
+	maxConcurrentPerFlowDials = 4
+	synStormFailThreshold     = 3
+	synStormCooldown          = 20 * time.Second
+)
+
+func isConnectTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "i/o timeout") || strings.Contains(s, "deadline exceeded")
+}
+
+func isConnectRefusedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "connection refused") || strings.Contains(s, "actively refused")
+}
+
+func (m *Manager) noteDirectDialOK() {
+	m.synFailStreak.Store(0)
+	if m.synStormUntil.Load() > 0 && time.Now().UnixNano() >= m.synStormUntil.Load() {
+		m.synStormUntil.Store(0)
+		m.synStormLogged.Store(false)
+	}
+}
+
+func (m *Manager) noteDirectDialError(err error) {
+	if !isConnectTimeoutErr(err) {
+		return
+	}
+	if m.synFailStreak.Add(1) >= synStormFailThreshold {
+		until := time.Now().Add(synStormCooldown).UnixNano()
+		m.synStormUntil.Store(until)
+		if m.muxOverflowOn() && !m.muxRefused() && m.synStormLogged.CompareAndSwap(false, true) {
+			stdlog.Printf("[MUX] SYN storm guard: %d consecutive direct-dial timeouts -> sharing stream-mux for %s",
+				synStormFailThreshold, synStormCooldown)
+		}
+	}
+}
+
+func (m *Manager) synStormActive() bool {
+	if m.perFlowDialing.Load() >= maxConcurrentPerFlowDials {
+		return true
+	}
+	until := m.synStormUntil.Load()
+	if until == 0 {
+		return false
+	}
+	if time.Now().UnixNano() < until {
+		return true
+	}
+	m.synStormUntil.Store(0)
+	m.synStormLogged.Store(false)
+	return false
+}
+
 func (m *Manager) openStreamTCP(ctx context.Context, proto byte, addr string, port uint16) (net.Conn, error) {
 	if m.useStreamMux() {
 		return m.openStreamMux(ctx, proto, addr, port)
@@ -1124,29 +1337,54 @@ func (m *Manager) openStreamTCP(ctx context.Context, proto byte, addr string, po
 	network, mode := m.transportFor(proto)
 	held := withChainGuard(ctx, chainHold)
 	reopenPerFlow := func(reopenCtx context.Context) (net.Conn, error) {
-		return m.openStreamPerFlow(withChainGuard(reopenCtx, chainHold), proto, addr, port, false, network, mode)
+		if m.synStormActive() || m.perFlowDialing.Load() >= 2 {
+			return nil, errHelloNoRoom
+		}
+		return m.openStreamPerFlow(reopenCtx, proto, addr, port, false, network, mode)
 	}
-	if mode == modeMux {
+	if mode == modeMux || (mode == modeReuse && m.muxOverflowOn() && !m.muxRefused()) {
 		if conn, err := m.openStreamMux(held, proto, addr, port); err == nil {
 			scored := m.scored(conn, network, mode)
 			if m.muxProven.Load() {
 				return scored, nil
 			}
 			return newReplayConn(m.liveContext(), scored, reopenPerFlow), nil
+		} else if ctx.Err() != nil || isConnectRefusedErr(err) {
+			return nil, err
 		}
-		mode = modeCap
+		if mode == modeMux {
+			mode = modeCap
+		}
+	}
+	// Protect against SYN-flood / rate-limit: if too many direct dials are already
+	// in flight or consecutive TCP connect timeouts were seen, divert burst to stream-mux
+	// even when mode.capped() is active.
+	if m.muxOverflowOn() && !m.muxRefused() && m.synStormActive() {
+		m.noteMuxOverflow()
+		if conn, err := m.openStreamMux(held, proto, addr, port); err == nil {
+			if m.muxProven.Load() {
+				return conn, nil
+			}
+			return newReplayConn(m.liveContext(), conn, reopenPerFlow), nil
+		} else if ctx.Err() != nil || isConnectRefusedErr(err) {
+			return nil, err
+		}
 	}
 	if mode == modePrewarm {
 		m.wantPrewarm()
 	}
-	if !m.muxOverflowOn() || mode.capped() {
+	// When stream-mux overflow is unavailable (disabled, refused by server, or volume-capped),
+	// run per-flow unguarded so clean networks (n.limit == 0) are not serialized to 1 handshake
+	// at a time / 3 per 500ms; helloGate still enforces helloMinGap and automatically learns
+	// n.limit if a burst-freeze censor drops rapid chains.
+	if !m.muxOverflowOn() || mode.capped() || m.muxRefused() {
 		conn, err := m.openStreamPerFlow(ctx, proto, addr, port, false, network, mode)
 		if err == nil {
 			m.notePerFlowWhileRefused()
 		}
 		return conn, err
 	}
-	conn, err := m.openStreamPerFlow(held, proto, addr, port, !m.muxRefused() && proto != protoUDP, network, mode)
+	conn, err := m.openStreamPerFlow(held, proto, addr, port, true, network, mode)
 	if err == nil {
 		m.notePerFlowWhileRefused()
 	}
@@ -1159,6 +1397,9 @@ func (m *Manager) openStreamTCP(ctx context.Context, proto byte, addr string, po
 	}
 	conn, err = m.openStreamMux(held, proto, addr, port)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
 		return reopenPerFlow(ctx)
 	}
 	return newReplayConn(m.liveContext(), conn, reopenPerFlow), nil

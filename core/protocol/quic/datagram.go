@@ -305,7 +305,8 @@ type DatagramClient struct {
 	cancel   context.CancelFunc
 
 	mu      sync.Mutex
-	targets map[string]chan []byte
+	closed  bool
+	targets map[string]map[chan []byte]struct{}
 }
 
 func NewDatagramClient(conn *quicgo.Conn) *DatagramClient {
@@ -315,7 +316,7 @@ func NewDatagramClient(conn *quicgo.Conn) *DatagramClient {
 		sender:   newRTFECSender(),
 		receiver: newRTFECReceiver(),
 		cancel:   cancel,
-		targets:  make(map[string]chan []byte),
+		targets:  make(map[string]map[chan []byte]struct{}),
 	}
 	go c.receiveLoop(ctx)
 	go c.sweepLoop(ctx)
@@ -329,7 +330,7 @@ func (c *DatagramClient) deliver(payload []byte) {
 	}
 	key := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	c.mu.Lock()
-	if ch := c.targets[key]; ch != nil {
+	for ch := range c.targets[key] {
 		select {
 		case ch <- data:
 		default:
@@ -392,15 +393,30 @@ func (c *DatagramClient) RegisterTarget(host string, port uint16) (<-chan []byte
 	key := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	ch := make(chan []byte, 64)
 	c.mu.Lock()
-	c.targets[key] = ch
+	if c.closed {
+		c.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
+	subs := c.targets[key]
+	if subs == nil {
+		subs = make(map[chan []byte]struct{})
+		c.targets[key] = subs
+	}
+	subs[ch] = struct{}{}
 	c.mu.Unlock()
 	var once sync.Once
 	unregister := func() {
 		once.Do(func() {
 			c.mu.Lock()
-			if c.targets[key] == ch {
-				delete(c.targets, key)
-				close(ch)
+			if subs := c.targets[key]; subs != nil {
+				if _, ok := subs[ch]; ok {
+					delete(subs, ch)
+					if len(subs) == 0 {
+						delete(c.targets, key)
+					}
+					close(ch)
+				}
 			}
 			c.mu.Unlock()
 		})
@@ -409,6 +425,17 @@ func (c *DatagramClient) RegisterTarget(host string, port uint16) (<-chan []byte
 }
 
 func (c *DatagramClient) Close() {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		for key, subs := range c.targets {
+			for ch := range subs {
+				close(ch)
+			}
+			delete(c.targets, key)
+		}
+	}
+	c.mu.Unlock()
 	c.cancel()
 }
 

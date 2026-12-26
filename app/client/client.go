@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
@@ -25,19 +26,38 @@ import (
 	"github.com/nekoskin/whispera/core/socks5"
 	"github.com/nekoskin/whispera/core/tunnel"
 
-	_ "go.uber.org/automaxprocs"
+	"go.uber.org/automaxprocs/maxprocs"
 )
+
+func init() { _, _ = maxprocs.Set() }
 
 var log = logger.Module("client")
 
-var Version = "app/v0.9.13"
+var Version = "app/v0.9.15"
 
 type clientRuntimeParams struct {
+	mu               sync.RWMutex
 	serverAddress    string
 	asnBypassEnabled bool
 	whisperaSecret   []byte
 	tunnelPSK        []byte
 	transports       []string
+}
+
+func (p *clientRuntimeParams) serverAddr() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.serverAddress
+}
+
+func (p *clientRuntimeParams) setServerAddr(addr string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if addr == "" || addr == p.serverAddress {
+		return false
+	}
+	p.serverAddress = addr
+	return true
 }
 
 var (
@@ -80,6 +100,7 @@ var (
 	policyTrainer    = flag.String("policy-trainer", os.Getenv("WHISPERA_POLICY_TRAINER"), "PyTorch script that fine-tunes the policy net on this machine as dials come in (neural/mutate.py); empty keeps the shipped weights")
 	policyPython     = flag.String("policy-python", envOr("WHISPERA_POLICY_PYTHON", "python"), "Python with PyTorch installed that runs -policy-trainer")
 	patternDumps     = flag.String("pattern-dumps", os.Getenv("WHISPERA_PATTERN_DUMPS"), "Directory where the first dial of every block pattern the policy net never trained on is saved as a classic pcap (empty = dumps beside the client state)")
+	stateDirFlag     = flag.String("state-dir", os.Getenv("WHISPERA_STATE_DIR"), "Directory for neural policy, dial trace, device ID, and pattern dumps")
 	udpHold          = flag.Duration("udp-hold", envDuration("WHISPERA_UDP_HOLD", 80*time.Millisecond), "Longest a UDP datagram waits to leave together with the next ones, drawn at random per batch, so a call's steady rhythm does not show on the wire (0 = off). Adds up to this much one-way delay")
 	udpHoldAlways    = flag.Bool("udp-hold-always", os.Getenv("WHISPERA_UDP_HOLD_ALWAYS") == "1", "Hold every UDP flow; off holds only flows to a target whose earlier flow was frozen")
 	prewarmConns     = flag.Int("prewarm-conns", envInt("WHISPERA_PREWARM_CONNS", tunnel.DefaultPrewarmConns), "How many ready connections prewarm mode keeps open on a network that freezes connections after about 16 KB, opened one at a time (0 = never prewarm; at most -idle-conns)")
@@ -110,10 +131,19 @@ func envDuration(name string, fallback time.Duration) time.Duration {
 }
 
 const (
-	onlinePolicyFile = "policy-online.json"
-	genePoolFile     = "genes.json"
-	dialTraceFile    = "dials.csv"
-	patternDumpsDir  = "dumps"
+	onlinePolicyFile  = "policy-online.json"
+	genePoolFile      = "genes.json"
+	thinkerStateFile  = "policy-thinker.json"
+	synthConfigsFile  = "synthesized-configs.json"
+	aiJournalFile     = "ai-journal.log"
+	aiVocabFile       = "vocab.json"
+	aiLLMFile         = "llm.json"
+	aiMimicsFile      = "mimics.json"
+	sniClonesFile     = "sni-clones.json"
+	sigGuardFile      = "signature-guard.json"
+	vmInventionsFile  = "invented-programs.json"
+	dialTraceFile     = "dials.csv"
+	patternDumpsDir   = "dumps"
 
 	cpuProfileSpan = 10 * time.Minute
 
@@ -130,6 +160,30 @@ func loadOnlinePolicy(ctx context.Context) (*protocol.HandshakeStrategy, func())
 		return strategy, func() {}
 	}
 	genePath := filepath.Join(filepath.Dir(policyPath), genePoolFile)
+	thinkerPath := filepath.Join(filepath.Dir(policyPath), thinkerStateFile)
+	synthCfgPath := filepath.Join(filepath.Dir(policyPath), synthConfigsFile)
+	journalPath := filepath.Join(filepath.Dir(policyPath), aiJournalFile)
+	vocabPath := filepath.Join(filepath.Dir(policyPath), aiVocabFile)
+	llmPath := filepath.Join(filepath.Dir(policyPath), aiLLMFile)
+	mimicsPath := filepath.Join(filepath.Dir(policyPath), aiMimicsFile)
+	sniClonesPath := filepath.Join(filepath.Dir(policyPath), sniClonesFile)
+	sigGuardPath := filepath.Join(filepath.Dir(policyPath), sigGuardFile)
+	vmInvPath := filepath.Join(filepath.Dir(policyPath), vmInventionsFile)
+	otaPath := filepath.Join(filepath.Dir(policyPath), "policy-ota.bin")
+	tunnel.SetOTASavePath(otaPath)
+	if v, err := protocol.LoadSavedOTA(otaPath, nil); err == nil && v > 0 {
+		stdlog.Printf("[OTA] loaded saved signed weights v%d", v)
+	}
+	protocol.SharedThinker().ConfigurePaths(thinkerPath, synthCfgPath)
+	if runtime.GOOS != "android" {
+		protocol.SharedAIJournal().SetPath(journalPath)
+		protocol.SharedLexicon().SetPath(vocabPath)
+		protocol.SharedLLMBridge().SetPath(llmPath)
+	}
+	protocol.SharedMimicRegistry().SetPath(mimicsPath)
+	protocol.SharedSNICloneProfiler().SetPath(sniClonesPath)
+	protocol.SharedSignatureGuard().SetPath(sigGuardPath)
+	protocol.SharedVMInventor().ConfigurePath(vmInvPath)
 
 	save := func() {
 		if err := protocol.SaveOnlinePolicy(policyPath); err != nil {
@@ -138,15 +192,42 @@ func loadOnlinePolicy(ctx context.Context) (*protocol.HandshakeStrategy, func())
 		if err := protocol.SaveGenePool(genePath); err != nil {
 			stdlog.Printf("gene pool save: %v", err)
 		}
+		if err := protocol.SharedThinker().Save(); err != nil {
+			stdlog.Printf("thinker state save: %v", err)
+		}
+		if err := protocol.SharedThinker().ConfigStore().Save(); err != nil {
+			stdlog.Printf("synthesized configs save: %v", err)
+		}
+		if err := protocol.SharedMimicRegistry().Save(); err != nil {
+			stdlog.Printf("mimic registry save: %v", err)
+		}
+		if err := protocol.SharedSNICloneProfiler().Save(); err != nil {
+			stdlog.Printf("sni clones save: %v", err)
+		}
+		if err := protocol.SharedSignatureGuard().Save(); err != nil {
+			stdlog.Printf("signature guard save: %v", err)
+		}
+		if err := protocol.SharedVMInventor().Save(); err != nil {
+			stdlog.Printf("vm inventions save: %v", err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(policyPath), 0o700); err != nil {
 		stdlog.Printf("online policy dir: %v", err)
 	}
-	if err := protocol.LoadOnlinePolicy(policyPath); err != nil && !os.IsNotExist(err) {
-		stdlog.Printf("online policy load: %v", err)
+	if err := protocol.LoadOnlinePolicy(policyPath); err != nil {
+		if os.IsNotExist(err) {
+			protocol.ResetOnlinePolicy()
+		} else {
+			stdlog.Printf("online policy load: %v", err)
+		}
 	}
-	if err := protocol.LoadGenePool(genePath); err != nil && !os.IsNotExist(err) {
-		stdlog.Printf("gene pool load: %v", err)
+	if err := protocol.LoadGenePool(genePath); err != nil {
+		if os.IsNotExist(err) {
+			protocol.ResetGenePool()
+			tunnel.ResetAutoEvolve()
+		} else {
+			stdlog.Printf("gene pool load: %v", err)
+		}
 	}
 	protocol.SetPolicyTrainer(*policyPython, *policyTrainer)
 
@@ -198,7 +279,7 @@ func (r *clientRuntime) tunnelCfg(transport, addr string, tc map[string]interfac
 }
 
 func (r *clientRuntime) newTunnel(transport string) *tunnel.Manager {
-	c := r.tunnelCfg(transport, r.params.serverAddress, r.cfg.TransportConfig)
+	c := r.tunnelCfg(transport, r.params.serverAddr(), r.cfg.TransportConfig)
 	c.TransportWhitelist = r.cfg.TransportWhitelist
 	c.TransportBlacklist = r.cfg.TransportBlacklist
 	m, _ := tunnel.New(c)
@@ -228,7 +309,7 @@ func (r *clientRuntime) entryCfg(e *TransportEntry) *tunnel.Config {
 		tc["sni"] = customSNI
 	}
 
-	c := r.tunnelCfg(transport, r.params.serverAddress, tc)
+	c := r.tunnelCfg(transport, r.params.serverAddr(), tc)
 	c.ForceObfuscation = force
 	c.BehavioralProfile = profile
 	c.CustomSNI = customSNI
@@ -251,9 +332,10 @@ func newPoolEntry(id, transport, server string, status connStatus, m *tunnel.Man
 }
 
 func (r *clientRuntime) addStandbyTransports() {
+	addr := r.params.serverAddr()
 	for _, transport := range r.params.transports[1:] {
 		m := r.newTunnel(transport)
-		e := newPoolEntry(pool.NextID(), transport, r.params.serverAddress, connStatusStandby, m)
+		e := newPoolEntry(pool.NextID(), transport, addr, connStatusStandby, m)
 		pool.Add(e)
 	}
 }
@@ -279,9 +361,8 @@ func (r *clientRuntime) startSubscription() *config.SubscriptionManager {
 		}
 		best := keys[0]
 		stdlog.Printf("Subscription updated: %d keys available, using %q (server=%s)", len(keys), best.Name, best.Server)
-		if best.Server != "" && best.Server != r.params.serverAddress {
-			r.params.serverAddress = best.Server
-			stdlog.Printf("Subscription: server address updated to %s", r.params.serverAddress)
+		if r.params.setServerAddr(best.Server) {
+			stdlog.Printf("Subscription: server address updated to %s", best.Server)
 		}
 	})
 	mgr.Start()
@@ -356,13 +437,14 @@ func (r *clientRuntime) connectPrimary(primary *TransportEntry, ks *killswitch.K
 	}
 
 	setStatus(connStatusConnected, nil)
-	stdlog.Printf("Connected to %s (%s)", r.params.serverAddress, r.params.transports[0])
+	addr := r.params.serverAddr()
+	stdlog.Printf("Connected to %s (%s)", addr, r.params.transports[0])
 
 	if !*noInternalTun {
 		return
 	}
 
-	armKillSwitch(ks, r.params.serverAddress)
+	armKillSwitch(ks, addr)
 }
 
 func newLifecycle() *lifecycle.Manager {
@@ -378,15 +460,21 @@ func newLifecycle() *lifecycle.Manager {
 }
 
 func stopPool(socksMod *socks5.Module) {
+	socksMod.Stop()
 	for _, e := range pool.List() {
 		e.mu.Lock()
+		cancel := e.cancel
 		mgr := e.mgr
+		e.cancel = nil
 		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		if mgr != nil {
 			mgr.Stop()
 		}
 	}
-	socksMod.Stop()
+	pool.Reset()
 }
 
 func startCPUProfile(path string) func() {
@@ -420,6 +508,7 @@ func startCPUProfile(path string) func() {
 func waitForShutdown(ctx context.Context) {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 	select {
 	case <-sigChan:
 	case <-ctx.Done():
@@ -436,21 +525,28 @@ func RunMain() {
 	if !mobileMode {
 		flag.Parse()
 	}
-	if *forceFingerprint != "" {
-		fingerprint.SetForced(*forceFingerprint)
-	}
+	fingerprint.SetForced(*forceFingerprint)
 
 	setupLogging()
+	defer func() {
+		if r := recover(); r != nil {
+			stdlog.Printf("[Error] app/client: FATAL PANIC: %v\n%s", r, debug.Stack())
+			panic(r)
+		}
+	}()
 	defer startCPUProfile(*cpuProfile)()
 	cfg := loadClientConfig()
 
 	lc := newLifecycle()
+	defer lc.Stop()
 	ctx := lc.Context()
 
+	migrateLegacyStateDir()
 	logDeviceID()
 	if mobileMode {
 		tunnel.SetDialTracePath(statePath(dialTraceFile))
 	}
+	checkAutoResetOnStartup(cfg.Server)
 	strategy, flushPolicy := loadOnlinePolicy(ctx)
 	defer flushPolicy()
 
@@ -470,9 +566,15 @@ func RunMain() {
 			if err != nil {
 				fatalf("Packet log: %v", err)
 			}
+			defer func() {
+				tunnel.SetPacketLog(nil)
+				if packets.f != nil {
+					_ = packets.f.Close()
+				}
+			}()
 			tunnel.SetPacketLog(packets)
 		}
-		pcapCfg := tunnel.PcapConfig{Interface: *pcapIface, Filter: *pcapFilter, Server: r.params.serverAddress, LogPackets: *pcapLog}
+		pcapCfg := tunnel.PcapConfig{Interface: *pcapIface, Filter: *pcapFilter, Server: r.params.serverAddr(), LogPackets: *pcapLog}
 		if err := tunnel.StartPcap(pcapCfg); err != nil {
 			fatalf("Packet capture for the policy net: %v", err)
 		}
@@ -489,12 +591,16 @@ func RunMain() {
 		},
 		r.entryCfg,
 	)
+	dnsMod.SetDialContext(tunnels.DialStream)
+	protocol.SharedSNICloneProfiler().SetFallbackDialer(tunnels.DialStream)
+	defer protocol.SharedSNICloneProfiler().SetFallbackDialer(nil)
+	startGeoIPRefresh(ctx, stm, dnsMod, tunnels.DialStream)
 	socksMod.SetTunnel(tunnels)
 	if err := socksMod.Start(); err != nil {
 		fatalf("Failed to start SOCKS5: %v", err)
 	}
 
-	primary := newPoolEntry(pool.NextID(), r.params.transports[0], r.params.serverAddress,
+	primary := newPoolEntry(pool.NextID(), r.params.transports[0], r.params.serverAddr(),
 		connStatusConnecting, r.newTunnel(r.params.transports[0]))
 	pool.Add(primary)
 	r.addStandbyTransports()
@@ -515,11 +621,17 @@ func RunMain() {
 		fatalf("Failed to start: %v", err)
 	}
 
-	r.connectPrimary(primary, newKillSwitch())
+	ks := newKillSwitch()
+	if ks != nil {
+		defer func() {
+			if err := ks.Disable(); err != nil {
+				stdlog.Printf("WARNING: Failed to disable kill switch: %v", err)
+			}
+		}()
+	}
+	r.connectPrimary(primary, ks)
 
-	dnsMod.SetDialContext(tunnels.DialStream)
-	startGeoIPRefresh(ctx, stm, dnsMod, tunnels.DialStream)
-	stdlog.Printf("Ready: SOCKS5 %s, control %s, DNS via tunnel", *socksAddr, controlAddr)
+	_ = controlAddr
 
 	waitForShutdown(ctx)
 }

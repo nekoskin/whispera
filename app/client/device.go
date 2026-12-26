@@ -11,28 +11,20 @@ import (
 )
 
 func deviceIDPath() string {
-	if runtime.GOOS == "windows" {
-		appData := os.Getenv("APPDATA")
-		if appData == "" {
-			appData = os.TempDir()
-		}
-		return filepath.Join(appData, "whispera", "device.id")
-	}
 	return statePath("device.id")
 }
 
 func onlinePolicyPath() string {
-	if runtime.GOOS == "windows" {
-		appData := os.Getenv("APPDATA")
-		if appData == "" {
-			appData = os.TempDir()
-		}
-		return filepath.Join(appData, "whispera", onlinePolicyFile)
-	}
 	return statePath(onlinePolicyFile)
 }
 
-func statePath(name string) string {
+func stateDir() string {
+	if stateDirFlag != nil && *stateDirFlag != "" {
+		if err := os.MkdirAll(*stateDirFlag, 0o700); err == nil {
+			return *stateDirFlag
+		}
+		return *stateDirFlag
+	}
 	// On Android there is no home directory and the temp one is not ours to
 	// write in: every save failed and said so in the log, thousands of times.
 	// The log file we were given sits in the app's own directory, so state goes
@@ -40,21 +32,65 @@ func statePath(name string) string {
 	if mobileMode && *logFilePath != "" {
 		if dir := filepath.Dir(*logFilePath); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err == nil {
-				return filepath.Join(dir, name)
+				return dir
 			}
 		}
+	}
+	if runtime.GOOS == "windows" {
+		appData := os.Getenv("APPDATA")
+		if appData == "" {
+			appData = os.TempDir()
+		}
+		dir := filepath.Join(appData, "whispera")
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir
+		}
+		return dir
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		dir := filepath.Join(home, ".whispera")
 		if err := os.MkdirAll(dir, 0o700); err == nil {
-			return filepath.Join(dir, name)
+			return dir
 		}
 	}
 	dir := filepath.Join(os.TempDir(), ".whispera")
 	if err := os.MkdirAll(dir, 0o700); err == nil {
-		return filepath.Join(dir, name)
+		return dir
 	}
-	return filepath.Join(os.TempDir(), name)
+	return os.TempDir()
+}
+
+func statePath(name string) string {
+	return filepath.Join(stateDir(), name)
+}
+
+// migrateLegacyStateDir copies device.id and dials.csv from the legacy
+// %APPDATA%\whispera folder into -state-dir once when migrating to a unified
+// client directory. Existing files in -state-dir are never overwritten.
+func migrateLegacyStateDir() {
+	if runtime.GOOS != "windows" || stateDirFlag == nil || *stateDirFlag == "" {
+		return
+	}
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		return
+	}
+	legacy := filepath.Join(appData, "whispera")
+	dst := stateDir()
+	if filepath.Clean(legacy) == filepath.Clean(dst) {
+		return
+	}
+	for _, name := range []string{"device.id", dialTraceFile} {
+		dstPath := filepath.Join(dst, name)
+		if _, err := os.Stat(dstPath); err == nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(legacy, name))
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		_ = os.WriteFile(dstPath, data, 0o600)
+	}
 }
 
 func loadOrCreateDeviceID() ([16]byte, error) {

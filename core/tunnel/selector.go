@@ -115,11 +115,13 @@ var closedChan = func() chan struct{} {
 type selector struct {
 	m *Manager
 
-	sessionCache any
-	lane         datagramLane
-	strategy     *protocol.HandshakeStrategy
-	wantedFlow   atomic.Pointer[protocol.ConnLevers]
-	wantedCall   atomic.Pointer[protocol.ConnLevers]
+	sessionCache  any
+	lane          datagramLane
+	grpcMu        sync.Mutex
+	grpcTransport *grpc.Transport
+	strategy      *protocol.HandshakeStrategy
+	wantedFlow    atomic.Pointer[protocol.ConnLevers]
+	wantedCall    atomic.Pointer[protocol.ConnLevers]
 }
 
 type resumedArmKey struct{}
@@ -179,7 +181,7 @@ func (s *selector) leversFit(call bool) func(net.Conn) bool {
 			return true
 		}
 		have, _ := protocol.LeversOf(c)
-		return have == *want
+		return have.MatchesBase(*want)
 	}
 }
 
@@ -270,7 +272,7 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 
 		autoEvolve := autoEvolveEnabled(m.config.AutoEvolveDisabled)
 		release, err := sharedHellos.admit(ctx, helloKey, func() bool {
-			return strategy.JointAnyAlive(jointCtx, presets, fragmented) || hasEvolvedWinner(jointCtx, autoEvolve)
+			return strategy.JointAnyAlive(jointCtx, presets, fragmented) || hasEvolvedWinner(baseJointCtx, autoEvolve)
 		})
 		if err != nil {
 			return nil, err
@@ -281,7 +283,7 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 			return nil, err
 		}
 		strategy.SetJointChain(jointCtx, mark.pos, mark.gap)
-		migrate := !chainGuarded(ctx) && !sharedHellos.limited(helloKey)
+		migrate := (m.modes.volumeFrozen(baseNet) || protocol.MigrateEnabled()) && !chainGuarded(ctx) && !sharedHellos.limited(helloKey)
 
 		a, resuming := resumedArm(ctx)
 		onlineChose, isPinned := resuming, false
@@ -292,10 +294,11 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 					a, onlineChose = seeded, true
 				}
 			}
+			allowHold := carriesUDP(ctx) && m.modes.volumeFrozen(baseNet)
 			if holding && !onlineChose {
-				a, onlineChose = strategy.SelectJointOnlineHeld(jointCtx, presets, fragmented, migrate, carriesUDP(ctx), protocol.MovedOffArm(ctx), held.preset, held.dropPQ)
+				a, onlineChose = strategy.SelectJointOnlineHeld(jointCtx, presets, fragmented, migrate, allowHold, protocol.MovedOffArm(ctx), held.preset, held.dropPQ)
 				if !strategy.JointAnyAliveHeld(jointCtx, presets, fragmented, held.preset, held.dropPQ) {
-					alt, altOK := strategy.SelectJointOnline(jointCtx, presets, fragmented, migrate, carriesUDP(ctx), protocol.MovedOffArm(ctx))
+					alt, altOK := strategy.SelectJointOnline(jointCtx, presets, fragmented, migrate, allowHold, protocol.MovedOffArm(ctx))
 					if strategy.JointAnyAlive(jointCtx, presets, fragmented) || ((held.dropPQ || sharedHellos.droppedCount(helloKey) >= 2) && altOK && (!onlineChose || strategy.JointPredict(jointCtx, alt) > strategy.JointPredict(jointCtx, a))) {
 						sharedHellos.releaseHold(helloKey)
 						holding, a, onlineChose = false, alt, altOK
@@ -303,7 +306,7 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 				}
 			}
 			if !onlineChose {
-				a, onlineChose = strategy.SelectJointOnline(jointCtx, presets, fragmented, migrate, carriesUDP(ctx), protocol.MovedOffArm(ctx))
+				a, onlineChose = strategy.SelectJointOnline(jointCtx, presets, fragmented, migrate, allowHold, protocol.MovedOffArm(ctx))
 			}
 			a, isPinned = pinnedArm(a, presets)
 			if holding && onlineChose && !isPinned {
@@ -316,6 +319,32 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 		c.DropPQ = protocol.JointArmDropPQ(a, presets)
 		if onlineChose || isPinned {
 			c.Levers = armLevers(a, presets)
+		}
+		if onlineChose && !isPinned && !resuming && c.Levers != nil {
+			if !carriesUDP(ctx) {
+				if predCap, conf, ok := strategy.JointPredictedCap(jointCtx); ok && conf >= 0.70 {
+					m.modes.setPreferredDownCap(network, predCap)
+					if migrate {
+						c.Levers.Migrate = true
+					}
+				}
+			}
+			if !carriesUDP(ctx) && m.modes.volumeFrozen(baseNet) {
+				if advice := strategy.JointShaping(jointCtx); advice.Padding {
+					c.Levers.Shaped = true
+				}
+				modeHint := strategy.JointMode(jointCtx)
+				m.modes.applyHint(network, modeHint)
+				if modeHint.Mode == protocol.ModePrewarm && m.prewarmConns > 0 {
+					m.wantPrewarm()
+				}
+			}
+			if strategy.JointRegimeShift(jointCtx) >= 0.70 && m.prewarmConns > 0 {
+				m.wantPrewarm()
+			}
+			if camo := strategy.JointCamo(jointCtx); camo.Active() {
+				c.Levers.Camo = camo
+			}
 		}
 		if onlineChose && !isPinned && !resuming {
 			s.wanted(carriesUDP(ctx)).Store(c.Levers)
@@ -336,11 +365,49 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 		}
 
 		c.Arm = jointArm
-		gene, geneUsed := applyGene(jointCtx, strategy, &c, m.asnBypassDialer, presets, fragmented, autoEvolve)
+		gene, activeRecipe, geneUsed := applyBypassPlan(baseJointCtx, strategy, &c, m.asnBypassDialer, presets, fragmented, autoEvolve, carriesUDP(ctx), m.modes.volumeFrozen(baseNet))
+		if activeRecipe != nil && !carriesUDP(ctx) {
+			if activeRecipe.Post.VolumeCapBytes > 0 {
+				// Record preferred cap without prematurely forcing per-flow ModeCap
+				// before an actual volume freeze is observed on this session.
+				m.modes.setPreferredDownCap(network, activeRecipe.Post.VolumeCapBytes)
+			}
+			switch activeRecipe.Post.Mode {
+			case "split", "cap":
+				// Only apply ModeCap hint if this network has already experienced
+				// a live volume freeze, avoiding cold-start per-flow SYN storms.
+				if m.modes.volumeFrozen(network) {
+					m.modes.applyHint(network, protocol.ModeAdvice{Mode: protocol.ModeCap, Confidence: 0.90})
+				}
+			case "prewarm":
+				if m.modes.volumeFrozen(network) {
+					m.modes.applyHint(network, protocol.ModeAdvice{Mode: protocol.ModePrewarm, Confidence: 0.90})
+				}
+			case "mux":
+				m.modes.applyHint(network, protocol.ModeAdvice{Mode: protocol.ModeMux, Confidence: 0.90})
+			}
+		}
 		if geneUsed && presets > 0 {
 			sentPreset = gene.Ident % presets
 			if sentPreset < 0 {
 				sentPreset += presets
+			}
+		}
+
+		sentJA4 := ""
+		if len(c.HelloRaw) > 0 {
+			sentJA4 = fingerprint.ComputeJA4(c.HelloRaw)
+		} else if sentPreset >= 0 {
+			sentJA4 = fingerprint.PresetJA4(sentPreset)
+		}
+		sentGrammar := "tls_classic"
+		sentMimic := "off"
+		if c.Levers != nil {
+			sentGrammar = c.Levers.Camo.Grammar.String()
+			if c.Levers.Camo.CustomMimic != nil && c.Levers.Camo.CustomMimic.Name != "" {
+				sentMimic = c.Levers.Camo.CustomMimic.Name
+			} else {
+				sentMimic = c.Levers.Camo.Mimic.String()
 			}
 		}
 
@@ -363,9 +430,11 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 			}
 		}
 		liveDeath := func(down int64, lived time.Duration, tail []protocol.WirePacket) {
+			protocol.SharedSignatureGuard().Observe(jointCtx, c.ServerName, sentJA4, sentGrammar, sentMimic, false, protocol.SymptomLiveReset, protocol.WireCutOff)
 			if id := dialID.Load(); id != 0 {
 				strategy.NoteJointLiveDeath(jointCtx, id, down, lived, tail)
-				s.preferLevers(jointCtx, presets, fragmented, migrate && !sharedHellos.limited(helloKey), carriesUDP(ctx))
+				allowMigrate := (m.modes.volumeFrozen(baseNet) || protocol.MigrateEnabled()) && !chainGuarded(ctx) && !sharedHellos.limited(helloKey)
+				s.preferLevers(jointCtx, presets, fragmented, allowMigrate, carriesUDP(ctx))
 			}
 		}
 
@@ -374,12 +443,29 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 				trace(result, dialStageHandshake, latency, symptom, 0, wire, measure)
 				return
 			}
+			protocol.SharedSignatureGuard().Observe(jointCtx, c.ServerName, sentJA4, sentGrammar, sentMimic, result == protocol.HandshakeOK, symptom, wire)
 			if geneUsed {
-				observeGene(jointCtx, gene, result == protocol.HandshakeOK, latency, symptom, wire)
+				observeBypassPlan(baseJointCtx, strategy, presets, gene, activeRecipe, result == protocol.HandshakeOK, latency, symptom, wire, measure, overIPv6)
+				// Also record live outcome into onlinePolicy so the 252k neural window
+				// stays fresh (seeing real recoveries & goodput instead of freezing on
+				// the old pre-bypass failures).
+				recArm := jointArm
+				if recArm < 0 {
+					recArm = protocol.GeneArm(gene, presets)
+				}
+				if recArm >= 0 && !resuming {
+					dialID.Store(strategy.NoteJointOnline(jointCtx, recArm, protocol.DialNote{
+						Alive:   result == protocol.HandshakeOK,
+						Strong:  protocol.HandshakeBlocked(result),
+						Wire:    wire,
+						Slow:    protocol.PolicySlowness(latency, flowConnect),
+						Measure: measure,
+					}))
+				}
 				trace(result, dialStageHandshake, latency, symptom, 0, wire, measure)
 				return
 			}
-			sharedEvolve.noteStandard(jointCtx, result == protocol.HandshakeOK)
+			sharedEvolve.noteStandard(baseJointCtx, result == protocol.HandshakeOK)
 			if jointArm < 0 || resuming {
 				return
 			}
@@ -404,6 +490,7 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 		c.OnConnected = func(local, remote net.Addr, connect time.Duration) {
 			flowLocal, flowRemote, flowConnect = local, remote, connect
 			sharedWire.watch(local, remote, choice)
+			strategy.SetJointPassport(jointCtx, protocol.NetPassport{IPv6: overIPv6, BaseRTT: connect})
 		}
 		c.OnHelloSent = func() { sharedHellos.sent(helloKey) }
 		handshake, connectFailed := protocol.HandshakeLocal, false
@@ -411,13 +498,18 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 			handshake = result
 			wire, measure, frames := sharedWire.settle(flowLocal, flowRemote, flowConnect, result == protocol.HandshakeOK)
 			measure.ChainPos, measure.ChainGap = mark.pos, mark.gap
+			strategy.SetJointPassport(jointCtx, protocol.PassportFromMeasure(overIPv6, measure))
 			observe(result, symptom, latency, wire, measure)
 			switch result {
 			case protocol.HandshakeOK:
 				m.clearFailure()
+				sharedAutoReset.noteOK()
 			case protocol.HandshakeLocal:
 			default:
 				m.holdPrewarm()
+				if symptom == protocol.SymptomHelloSilent || symptom == protocol.SymptomHelloReset {
+					sharedAutoReset.noteHelloSilent(baseJointCtx)
+				}
 				pattern := noteBlockPattern(protocol.DialHandshakeDead, wire, measure.Packets, frames)
 				m.noteFailure(FailureCause{Cause: CauseHandshakeBlocked, Symptom: string(symptom), Wire: wire.String(), Pattern: pattern, AtMs: time.Now().UnixMilli()})
 			}
@@ -426,6 +518,9 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 			connectFailed = true
 			if cause, known := connectFailure(symptom); known {
 				m.noteFailure(cause)
+				if cause.Cause != CauseNetworkDown {
+					sharedAutoReset.noteConnDead(baseJointCtx, true)
+				}
 			}
 			trace(result, dialStageConnect, latency, symptom, 0, protocol.WireNoSignature, protocol.DialMeasure{})
 		}
@@ -438,6 +533,25 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 		}
 		c.OnLiveEnd = func(end protocol.LiveEnd) {
 			if !end.Stalled || end.Reset {
+				const minGoodputMeasureBytes = 256 << 10
+				if !end.Stalled && !end.Reset {
+					if id := dialID.Load(); id != 0 {
+						if end.ActiveDur > 0 && end.ActiveDown >= minGoodputMeasureBytes {
+							strategy.NoteJointLiveGoodput(jointCtx, id, end.ActiveDown, end.ActiveDur)
+						}
+						if end.Dur >= 2*time.Minute || end.Down >= 2<<20 {
+							strategy.NoteJointLiveSurvival(jointCtx, id, end.Down, end.Dur)
+						}
+					}
+					if activeRecipe != nil && end.ActiveDur > 0 && end.ActiveDown >= minGoodputMeasureBytes {
+						bps := int64(float64(end.ActiveDown) / end.ActiveDur.Seconds())
+						protocol.SharedThinker().Observe(baseJointCtx, protocol.ThinkOutcome{
+							Recipe:     *activeRecipe,
+							Alive:      true,
+							GoodputBps: bps,
+						})
+					}
+				}
 				sharedWire.drop(flowLocal, flowRemote)
 				return
 			}
@@ -445,6 +559,15 @@ func (s *selector) whisperaDial() (func(context.Context) (net.Conn, error), bool
 			if symptom := end.Symptom(); symptom == protocol.SymptomStallVolume || symptom == protocol.SymptomStallUnanswered {
 				if symptom == protocol.SymptomStallVolume && !carriesUDP(ctx) {
 					m.modes.sawVolumeFreezeAt(network, end.Down)
+				}
+				if activeRecipe != nil {
+					protocol.SharedThinker().Observe(baseJointCtx, protocol.ThinkOutcome{
+						Recipe:     *activeRecipe,
+						Alive:      true,
+						Symptom:    symptom,
+						Packets:    tail,
+						LiveDiedAt: end.Down,
+					})
 				}
 				liveDeath(end.Down, end.Dur, tail)
 				pattern := noteBlockPattern(protocol.DialLiveDead, protocol.WireNoSignature, tail, frames)
@@ -471,9 +594,34 @@ func (s *selector) currentLane() *protocol.QUICLane {
 	return s.lane.quic
 }
 
+func (s *selector) recipeDisablesQUIC() bool {
+	_, sni := s.serverTarget()
+	netName := currentNetwork()
+	store := protocol.SharedThinker().ConfigStore()
+	for _, ctxKey := range []string{
+		armContext(sni, netName+callNetworkTag, "joint"),
+		armContext(sni, netName, "joint"),
+	} {
+		if cfg, ok := store.Active(ctxKey); ok && cfg != nil && cfg.Recipe.Post.DisableQUIC {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *selector) quicLane(ctx context.Context) (*protocol.QUICLane, error) {
+	if s.recipeDisablesQUIC() {
+		return nil, errNoQUICLane
+	}
 	if lane := s.currentLane(); lane != nil {
 		return lane, nil
+	}
+	if s.strategy != nil {
+		_, sni := s.serverTarget()
+		udpCtx := armContext(sni, currentNetwork()+callNetworkTag, "joint")
+		if mode := s.strategy.JointMode(udpCtx); !mode.QUICOK {
+			return nil, errNoQUICLane
+		}
 	}
 	done, ok := s.laneDial()
 	if !ok {
@@ -524,19 +672,30 @@ func (s *selector) laneDial() (<-chan struct{}, bool) {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), datagramDialTimeout)
+		baseCtx := m.stopCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, datagramDialTimeout)
 		defer cancel()
 
 		lane, err := protocol.DialQUICLane(ctx, cfg)
 		if err != nil {
 			log.Warn("QUIC lane unavailable, UDP stays on the tunnel and TCP flows have no QUIC to fall back to: %v", err)
 		}
+		stopped := baseCtx.Err() != nil
 		s.lane.mu.Lock()
 		s.lane.dialing = nil
-		s.lane.quic = lane
+		if !stopped {
+			s.lane.quic = lane
+		}
 		s.lane.mu.Unlock()
 		close(done)
 		if lane == nil {
+			return
+		}
+		if stopped {
+			lane.Close()
 			return
 		}
 		m.noteQUICLaneUp(lane)
@@ -548,6 +707,21 @@ func (s *selector) laneDial() (<-chan struct{}, bool) {
 		s.lane.mu.Unlock()
 	}()
 	return done, true
+}
+
+func (s *selector) closeLane() {
+	s.lane.mu.Lock()
+	lane := s.lane.quic
+	gd := s.lane.quicGD
+	s.lane.quic = nil
+	s.lane.quicGD = nil
+	s.lane.mu.Unlock()
+	if gd != nil {
+		gd.Close()
+	}
+	if lane != nil {
+		lane.Close()
+	}
 }
 
 func (s *selector) adoptDatagramConn(c *quicgo.Conn) {
@@ -577,14 +751,22 @@ func (s *selector) grpcDial() (func(context.Context) (net.Conn, error), bool) {
 	if !m.config.EnableGRPC || m.config.GRPCAddr == "" {
 		return nil, false
 	}
-	t, err := grpc.New(&grpc.Config{
-		ListenAddr: "127.0.0.1:0",
-		ServerName: m.config.GRPCServerName,
-		UseTLS:     m.config.GRPCUseTLS,
-	})
-	if err != nil {
-		return nil, false
+	s.grpcMu.Lock()
+	t := s.grpcTransport
+	if t == nil {
+		var err error
+		t, err = grpc.New(&grpc.Config{
+			ListenAddr: "127.0.0.1:0",
+			ServerName: m.config.GRPCServerName,
+			UseTLS:     m.config.GRPCUseTLS,
+		})
+		if err != nil {
+			s.grpcMu.Unlock()
+			return nil, false
+		}
+		s.grpcTransport = t
 	}
+	s.grpcMu.Unlock()
 	addr := m.config.GRPCAddr
 	psk := m.config.PSK
 	return func(ctx context.Context) (net.Conn, error) {
@@ -599,7 +781,55 @@ func (s *selector) grpcDial() (func(context.Context) (net.Conn, error), bool) {
 	}, true
 }
 
+func (s *selector) httpPollDial() (func(context.Context) (net.Conn, error), bool) {
+	m := s.m
+	if !m.config.EnableHTTPPoll || len(m.config.WhisperaSecret) != 32 {
+		return nil, false
+	}
+	addr := m.config.WhisperaAddr
+	if addr == "" {
+		addr = m.config.ServerAddr
+	}
+	if addr == "" {
+		return nil, false
+	}
+	sni := m.config.WhisperaSNI
+	if m.config.ForceSNI != "" {
+		sni = m.config.ForceSNI
+	}
+	if sni == "" {
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			sni = h
+		} else {
+			sni = addr
+		}
+	}
+	frontHost := m.config.HTTPPollHost
+	if frontHost == "" {
+		frontHost = m.config.DomainFrontHost
+	}
+	pollPath := m.config.HTTPPollPath
+	secret := m.config.WhisperaSecret
+	certPin := m.config.WhisperaCertPin
+	idPub := m.config.WhisperaIDPub
+	return func(ctx context.Context) (net.Conn, error) {
+		return protocol.DialHTTPPoll(ctx, protocol.ClientConfig{
+			ServerAddr:    addr,
+			ServerName:    sni,
+			FrontHost:     frontHost,
+			HTTPPollPath:  pollPath,
+			SharedSecret:  secret,
+			ServerCertPin: certPin,
+			ServerIDPub:   idPub,
+			Control:       bindDefaultRoute,
+		})
+	}, true
+}
+
 func (s *selector) dial() func(context.Context) (net.Conn, error) {
+	if d, ok := s.httpPollDial(); ok {
+		return d
+	}
 	if d, ok := s.whisperaDial(); ok {
 		return d
 	}

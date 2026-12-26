@@ -34,7 +34,7 @@ func maybeCollect(b []byte) {
 	}
 	now := time.Now().UnixNano()
 	last := lastCollect.Load()
-	if now-last < int64(30*time.Second) {
+	if now-last < int64(5*time.Second) {
 		return
 	}
 	if !lastCollect.CompareAndSwap(last, now) {

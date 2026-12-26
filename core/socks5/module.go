@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	stdlog "log"
@@ -117,7 +118,7 @@ func (m *Module) Start() error {
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
-						stdlog.Printf("[SOCKS5] CRITICAL PANIC in Listener: %v", r)
+						stdlog.Printf("[Error] proxy/socks5: PANIC in Listener: %v\n%s", r, debug.Stack())
 					}
 				}()
 				if err := m.server.ListenAndServe(); err != nil {
@@ -210,26 +211,41 @@ func sniffPrefix(c net.Conn, n int, wait time.Duration) []byte {
 	return buf[:got]
 }
 
+const tlsSniffWait = 150 * time.Millisecond
+
 func sniffTLSHello(c net.Conn) (prefix []byte, isTLS, ok bool) {
+	c.SetReadDeadline(time.Now().Add(tlsSniffWait))
 	hdr := make([]byte, 3)
 	n, err := io.ReadFull(c, hdr)
+	c.SetReadDeadline(time.Time{})
 	if err != nil {
-		return nil, false, false
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return hdr[:n], false, true
+		}
+		if n == 0 {
+			return nil, false, false
+		}
+		return hdr[:n], false, true
 	}
 	prefix = hdr[:n]
 	return prefix, hdr[0] == 0x16 && hdr[1] == 0x03, true
 }
 
-func (m *Module) logDial(route, host string, port uint16, since time.Time, err error) {
-	took := time.Since(since).Round(time.Millisecond)
+func connRemote(c net.Conn) string {
+	if c != nil && c.RemoteAddr() != nil {
+		return c.RemoteAddr().String()
+	}
+	return "127.0.0.1:0"
+}
+
+func (m *Module) logDial(src, outbound, network, host string, port uint16, since time.Time, err error) {
 	if err != nil {
-		stdlog.Printf("[SOCKS5] %s → %s:%d failed in %s: %v", route, host, port, took, err)
+		took := time.Since(since).Round(time.Millisecond)
+		stdlog.Printf("[Error] proxy/socks5: %s rejected %s:%s:%d [socks5 -> %s] %v (%s)", src, network, host, port, outbound, err, took)
 		return
 	}
-	if !m.config.Debug {
-		return
-	}
-	stdlog.Printf("[SOCKS5] %s → %s:%d up in %s", route, host, port, took)
+	stdlog.Printf("%s accepted %s:%s:%d [socks5 -> %s]", src, network, host, port, outbound)
 }
 
 func (m *Module) handleConnection(clientConn net.Conn, targetAddr string, targetPort uint16) error {
@@ -248,19 +264,28 @@ func (c *countReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *countReader) SpliceTo(dst net.Conn) (int64, error) {
+	if s, ok := c.r.(interface{ SpliceTo(net.Conn) (int64, error) }); ok {
+		n, err := s.SpliceTo(dst)
+		c.n += n
+		return n, err
+	}
+	return buf.Copy(buf.NewReader(c), buf.NewWriter(dst))
+}
+
 func (m *Module) route(clientConn net.Conn, targetAddr string, targetPort uint16) (string, error) {
 	defer func() {
 		if r := recover(); r != nil {
-			stdlog.Printf("[SOCKS5] PANIC in handleConnection: %v", r)
+			stdlog.Printf("[Error] proxy/socks5: PANIC in handleConnection: %v\n%s", r, debug.Stack())
 		}
 	}()
 
 	if m.config.BlockTorrents && isTorrentPort(targetPort) {
-		stdlog.Printf("[SOCKS5] blocked (torrent port) → %s:%d", targetAddr, targetPort)
+		stdlog.Printf("%s rejected tcp:%s:%d [socks5 -> block] torrent port", connRemote(clientConn), targetAddr, targetPort)
 		return "", nil
 	}
 	if m.config.BlockFunc != nil && m.config.BlockFunc(targetAddr, targetPort) {
-		stdlog.Printf("[SOCKS5] blocked (rule) → %s:%d", targetAddr, targetPort)
+		stdlog.Printf("%s rejected tcp:%s:%d [socks5 -> block] rule", connRemote(clientConn), targetAddr, targetPort)
 		return "", nil
 	}
 
@@ -287,7 +312,7 @@ func (m *Module) route(clientConn net.Conn, targetAddr string, targetPort uint16
 			}
 			select {
 			case <-deadline.C:
-				stdlog.Printf("[SOCKS5] tunnel → %s:%d failed: tunnel not ready", targetAddr, targetPort)
+				stdlog.Printf("[Error] proxy/socks5: %s rejected tcp:%s:%d [socks5 -> proxy] tunnel not ready", connRemote(clientConn), targetAddr, targetPort)
 				return "", fmt.Errorf("tunnel not ready")
 			case <-wait:
 			}
@@ -324,11 +349,13 @@ func (m *Module) route(clientConn net.Conn, targetAddr string, targetPort uint16
 
 	dialStarted := time.Now()
 	stream, err := tunnel.OpenStream(ctx, proto, targetAddr, targetPort)
-	m.logDial("tunnel", targetAddr, targetPort, dialStarted, err)
+	m.logDial(connRemote(clientConn), "proxy", "tcp", targetAddr, targetPort, dialStarted, err)
 	if err != nil {
 		return "", fmt.Errorf("relay connect: %w", err)
 	}
 	defer stream.Close()
+
+	clientConn = protocol.WrapLiveMimicConn(clientConn, targetAddr, targetPort)
 
 	var src io.Reader = clientConn
 	if len(replay) > 0 {
@@ -432,6 +459,10 @@ type readerFunc func(p []byte) (int, error)
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func relayWithIdle(a, b net.Conn, idle time.Duration) {
+	relayWithIdleReaders(a, b, a, b, idle)
+}
+
+func relayWithIdleReaders(a, b net.Conn, aSrc, bSrc io.Reader, idle time.Duration) {
 	var last atomic.Int64
 	last.Store(time.Now().UnixNano())
 	track := func(r io.Reader) io.Reader {
@@ -462,7 +493,7 @@ func relayWithIdle(a, b net.Conn, idle time.Duration) {
 		}
 	}()
 
-	buf.Relay(a, b, track(a), track(b))
+	buf.Relay(a, b, track(aSrc), track(bSrc))
 	close(stop)
 }
 
@@ -493,12 +524,17 @@ func (m *Module) dialDirect(clientConn net.Conn, ip net.IP, host string, port ui
 	d := net.Dialer{Timeout: 10 * time.Second}
 	started := time.Now()
 	upstream, err := d.DialContext(ctx, "tcp", addr)
-	m.logDial("direct (bypass)", host, port, started, err)
+	m.logDial(connRemote(clientConn), "direct", "tcp", host, port, started, err)
 	if err != nil {
 		return fmt.Errorf("direct dial %s: %w", addr, err)
 	}
 	defer upstream.Close()
-	relayWithIdle(clientConn, upstream, directIdleTimeout)
+	clientConn = protocol.WrapLiveMimicConn(clientConn, host, port)
+	var aSrc io.Reader = clientConn
+	if port == 443 && CollectHook != nil {
+		aSrc = &collectPeekReader{Reader: aSrc}
+	}
+	relayWithIdleReaders(clientConn, upstream, aSrc, upstream, directIdleTimeout)
 	return nil
 }
 
@@ -559,9 +595,27 @@ func (s *udpStream) send(frame []byte) error {
 	return nil
 }
 
+func (s *udpStream) Close() error {
+	s.batchMu.Lock()
+	if s.flush != nil {
+		s.flush.Stop()
+		s.flush = nil
+	}
+	s.batch = nil
+	s.batchErr = net.ErrClosed
+	s.batchMu.Unlock()
+	if s.Conn != nil {
+		return s.Conn.Close()
+	}
+	return nil
+}
+
 func (s *udpStream) flushDue() {
 	s.batchMu.Lock()
 	defer s.batchMu.Unlock()
+	if s.batchErr != nil {
+		return
+	}
 	s.batchErr = s.flushLocked()
 }
 
@@ -620,6 +674,7 @@ type udpRelay struct {
 	movedOff  map[targetKey]net.Conn
 	rtTargets map[targetKey]func()
 	lane      *quic.DatagramClient
+	pending map[targetKey][][]byte
 }
 
 func (r *udpRelay) closeAll() {
@@ -629,6 +684,12 @@ func (r *udpRelay) closeAll() {
 	r.closed = true
 	for _, s := range r.streams {
 		s.Close()
+	}
+	for k, c := range r.movedOff {
+		if c != nil {
+			c.Close()
+		}
+		delete(r.movedOff, k)
 	}
 	for _, unregister := range r.rtTargets {
 		unregister()
@@ -651,28 +712,35 @@ func (r *udpRelay) switchLane(t TunnelManager, host string) {
 }
 
 func (r *udpRelay) dialTarget(t TunnelManager, key targetKey, host string, port uint16, movedOff net.Conn, packet []byte) {
+	dialStarted := time.Now()
 	ctx, cancel := context.WithTimeout(protocol.WithMovedOff(r.ctx, movedOff), streamDialTimeout)
 	conn, err := t.OpenStream(ctx, 0x11, host, port)
 	cancel()
+	src := "127.0.0.1:0"
+	if r.clientAddr != nil {
+		src = r.clientAddr.String()
+	}
 	if err != nil {
 		r.mu.Lock()
+		delete(r.pending, key)
 		delete(r.dialing, key)
 		r.mu.Unlock()
 		if r.ctx.Err() == nil {
-			stdlog.Printf("[SOCKS5-UDP] DialStream %s: %v", key, err)
+			r.module.logDial(src, "proxy", "udp", host, port, dialStarted, err)
 		}
 		return
 	}
+	r.module.logDial(src, "proxy", "udp", host, port, dialStarted, nil)
 
 	stream := &udpStream{Conn: conn}
-	_, wasFrozen := r.module.frozenUDP.Load(key)
-	levers, _ := protocol.LeversOf(conn)
-	if cfg := r.module.config; cfg.UDPHoldAlways || (wasFrozen && cfg.UDPHoldFrozen) || levers.Hold {
+	if cfg := r.module.config; cfg.UDPHoldAlways {
 		stream.hold = cfg.UDPHold
 	}
 
 	r.mu.Lock()
 	delete(r.dialing, key)
+	queued := r.pending[key]
+	delete(r.pending, key)
 	if r.closed {
 		r.mu.Unlock()
 		conn.Close()
@@ -682,6 +750,9 @@ func (r *udpRelay) dialTarget(t TunnelManager, key targetKey, host string, port 
 		r.mu.Unlock()
 		conn.Close()
 		r.sendStream(key, existing, packet)
+		for _, q := range queued {
+			r.sendStream(key, existing, q)
+		}
 		return
 	}
 	r.streams[key] = stream
@@ -691,6 +762,9 @@ func (r *udpRelay) dialTarget(t TunnelManager, key targetKey, host string, port 
 		r.retireStream(key, stream)
 	})
 	r.sendStream(key, stream, packet)
+	for _, q := range queued {
+			r.sendStream(key, stream, q)
+		}
 }
 
 func (r *udpRelay) moveStream(key targetKey, stream *udpStream) {
@@ -795,6 +869,9 @@ func (r *udpRelay) forward(host string, port uint16, payload []byte) {
 		return
 	}
 	if r.dialing[key] {
+		if len(r.pending[key]) < 32 {
+			r.pending[key] = append(r.pending[key], append([]byte(nil), payload...))
+}
 		r.mu.Unlock()
 		return
 	}
@@ -828,13 +905,11 @@ func (r *udpRelay) sendStream(key targetKey, stream *udpStream, payload []byte) 
 		r.dropStream(key, stream)
 		return
 	}
-	if stream.sent() {
-		r.moveStream(key, stream)
-	}
 }
 
 func (m *Module) handleUDPRelay(udpConn *net.UDPConn, tcpConn net.Conn) {
 	defer udpConn.Close()
+	defer tcpConn.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &udpRelay{
@@ -846,13 +921,18 @@ func (m *Module) handleUDPRelay(udpConn *net.UDPConn, tcpConn net.Conn) {
 		dialing:   make(map[targetKey]bool),
 		movedOff:  make(map[targetKey]net.Conn),
 		rtTargets: make(map[targetKey]func()),
+		pending: make(map[targetKey][][]byte),
 	}
 	defer r.closeAll()
 
 	go func() {
-		buf := make([]byte, 1)
-		tcpConn.Read(buf)
-		udpConn.Close()
+		oneByte := make([]byte, 1)
+		for {
+			if _, err := tcpConn.Read(oneByte); err != nil {
+				udpConn.Close()
+				return
+			}
+		}
 	}()
 
 	buf := make([]byte, 65535)
@@ -888,7 +968,7 @@ func pumpUDPStreamReplies(stream *udpStream, udpConn *net.UDPConn, clientAddr *n
 	defer cleanup()
 	defer func() {
 		if r := recover(); r != nil {
-			stdlog.Printf("[SOCKS5-UDP] PANIC in stream reader: %v\n%s", r, debug.Stack())
+			stdlog.Printf("[Error] proxy/socks5: PANIC in UDP stream reader: %v\n%s", r, debug.Stack())
 		}
 	}()
 

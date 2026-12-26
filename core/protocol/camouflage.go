@@ -7,8 +7,11 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -170,25 +173,135 @@ func relayToOrigin(conn net.Conn, raw []byte, addr string) bool {
 	return true
 }
 
-func camoDecoyAddr(decoyOrigin string) func(sni string) string {
-	fallbackHost := ""
-	if decoyOrigin != "" {
-		if u, err := url.Parse(decoyOrigin); err == nil {
-			fallbackHost = u.Hostname()
-		} else {
-			fallbackHost = decoyOrigin
+func parseDecoyOrigin(raw string) (scheme, host, port string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			scheme = strings.ToLower(u.Scheme)
+			host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+			port = u.Port()
+			return scheme, host, port
 		}
 	}
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return "", strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), "."), p
+	}
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	return "", strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), "."), ""
+}
+
+func listenPortOf(addr string) string {
+	if addr == "" {
+		return "443"
+	}
+	if _, p, err := net.SplitHostPort(addr); err == nil && p != "" {
+		return p
+	}
+	return "443"
+}
+
+func hasSNICert(decoyCertDir, sni string) bool {
+	certPath, _, ok := SNICertPaths(decoyCertDir, sni)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(certPath)
+	return err == nil
+}
+
+func firstSNICertDomain(decoyCertDir string) string {
+	if decoyCertDir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(decoyCertDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".crt" {
+			continue
+		}
+		name := normalizeDomain(strings.TrimSuffix(e.Name(), ".crt"))
+		if validSNI(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+func camoDecoyAddrForConfig(cfg *ServerConfig) func(sni string) string {
+	if cfg == nil {
+		return func(string) string { return "" }
+	}
+	ownDomain := normalizeDomain(cfg.Domain)
+	scheme, originHost, originPort := parseDecoyOrigin(cfg.DecoyOrigin)
+	listenPort := listenPortOf(cfg.ListenAddr)
+
+	explicitTarget := ""
+	if scheme != "http" && originHost != "" {
+		port := originPort
+		if port == "" {
+			port = "443"
+		}
+		// Never relay back to our own domain on the port we listen on (self-loop).
+		if ownDomain == "" || originHost != ownDomain || port != listenPort {
+			explicitTarget = net.JoinHostPort(originHost, port)
+		}
+	}
+
+	// Self-steal / own-domain mode: never act as an open SNI relay to arbitrary
+	// third-party hosts and never loop back to ownDomain:443. Either relay raw
+	// TLS to a dedicated local/upstream TLS decoy (e.g. https://127.0.0.1:8443),
+	// or return "" so camouflageListener hands off to passAsDecoy (ACME TLS +
+	// HTTP decoy proxy / built-in decoy).
+	if ownDomain != "" {
+		return func(sni string) string {
+			if cfg.httpPoll != nil && normalizeDomain(sni) == ownDomain {
+				return ""
+			}
+			return explicitTarget
+		}
+	}
+
+	// Plain HTTP decoy origin without own domain: terminate TLS locally and
+	// serve via newDecoyProxy instead of attempting a raw TLS relay.
+	if scheme == "http" {
+		return func(string) string { return "" }
+	}
+
+	// Dedicated non-443 TLS decoy origin (e.g. 127.0.0.1:8443): send all
+	// unauthenticated probes there without relaying arbitrary third-party SNIs.
+	if explicitTarget != "" && originPort != "" && originPort != "443" {
+		return func(string) string { return explicitTarget }
+	}
+
+	// Classic stolen-SNI mode: only relay SNIs that match the configured
+	// DecoyOrigin or an existing cloned cert in DecoyCertDir. Any unconfigured
+	// SNI (such as a prober testing google.com or localhost) falls back to the
+	// configured decoy target instead of making this server an open SNI proxy.
+	certDir := cfg.DecoyCertDir
 	return func(sni string) string {
-		host := sni
-		if !validSNI(host) {
-			host = fallbackHost
+		host := normalizeDomain(sni)
+		if validSNI(host) && (host == originHost || hasSNICert(certDir, host)) {
+			return net.JoinHostPort(host, "443")
 		}
-		if host == "" {
-			return ""
+		if explicitTarget != "" {
+			return explicitTarget
 		}
-		return net.JoinHostPort(host, "443")
+		if fb := firstSNICertDomain(certDir); fb != "" {
+			return net.JoinHostPort(fb, "443")
+		}
+		return ""
 	}
+}
+
+func camoDecoyAddr(decoyOrigin string) func(sni string) string {
+	return camoDecoyAddrForConfig(&ServerConfig{DecoyOrigin: decoyOrigin})
 }
 
 type camouflageListener struct {
@@ -344,18 +457,19 @@ func (l *camouflageListener) handle(conn net.Conn) {
 				"drift_windows", drift, "drift_seconds", drift*camoWindowSeconds)
 		}
 	}
-	if !decoyIPRateAllow(remote) {
-		traceLog.Infow("relaying to decoy, throttled", "remote", remote, "sni", ph.sni)
-		conn.Close()
-		return
-	}
-
 	target := l.decoyAddr(ph.sni)
-	traceLog.Infow("relaying to decoy", "remote", remote, "sni", ph.sni, "hello_err", err,
-		"camo_keys", len(keys), "has_keyshare", len(ph.keyShare) > 0, "target", target,
-		"why", selReason)
-	if relayToOrigin(conn, ph.raw, target) {
-		return
+	if target != "" {
+		if !decoyIPRateAllow(remote) {
+			traceLog.Infow("relaying to decoy, throttled", "remote", remote, "sni", ph.sni)
+			conn.Close()
+			return
+		}
+		traceLog.Infow("relaying to decoy", "remote", remote, "sni", ph.sni, "hello_err", err,
+			"camo_keys", len(keys), "has_keyshare", len(ph.keyShare) > 0, "target", target,
+			"why", selReason)
+		if relayToOrigin(conn, ph.raw, target) {
+			return
+		}
 	}
 	// Nowhere to relay — no decoy origin configured, no usable SNI, or it would
 	// not answer. Dropping the connection here is what a tunnel does; a web

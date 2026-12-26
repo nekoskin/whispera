@@ -59,6 +59,10 @@ type WhisperaOptions struct {
 	IPv6Only         bool
 	WhisperaMux      int
 
+	EnableHTTPPoll bool
+	HTTPPollHost   string
+	HTTPPollPath   string
+
 	EnableGRPC     bool
 	GRPCAddr       string
 	GRPCServerName string

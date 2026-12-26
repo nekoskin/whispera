@@ -136,6 +136,13 @@ func (p *TransportPool) NextID() string {
 	return fmt.Sprintf("conn-%d", n)
 }
 
+func (p *TransportPool) Reset() {
+	p.mu.Lock()
+	p.entries = make(map[string]*TransportEntry)
+	p.mu.Unlock()
+	atomic.StoreUint64(&p.counter, 0)
+}
+
 func (p *TransportPool) AnyConnected() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

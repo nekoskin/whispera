@@ -214,8 +214,20 @@ func (t *Transport) Dial(ctx context.Context, addr string) (net.Conn, error) {
 
 	client := NewTunnelServiceClient(conn)
 
-	stream, err := client.Tunnel(ctx)
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	stopWatch := context.AfterFunc(ctx, streamCancel)
+	stream, err := client.Tunnel(streamCtx)
+	if !stopWatch() {
+		// Dial ctx canceled during Tunnel() establishment.
+		streamCancel()
+		conn.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ctx.Err()
+	}
 	if err != nil {
+		streamCancel()
 		conn.Close()
 		return nil, err
 	}
@@ -226,6 +238,7 @@ func (t *Transport) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	return &grpcConn{
 		grpcStreamConn: grpcStreamConn{stream: stream, transport: t},
 		client:         conn,
+		cancel:         streamCancel,
 	}, nil
 }
 
@@ -433,17 +446,36 @@ func (c *grpcStreamConn) closeOnce() bool {
 
 func (c *grpcStreamConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
 func (c *grpcStreamConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-func (c *grpcStreamConn) SetDeadline(t time.Time) error      { return nil }
-func (c *grpcStreamConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *grpcStreamConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *grpcStreamConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() {
+		return fmt.Errorf("grpc stream does not support deadlines")
+	}
+	return nil
+}
+func (c *grpcStreamConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		return fmt.Errorf("grpc stream does not support read deadlines")
+	}
+	return nil
+}
+func (c *grpcStreamConn) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() {
+		return fmt.Errorf("grpc stream does not support write deadlines")
+	}
+	return nil
+}
 
 type grpcConn struct {
 	grpcStreamConn
 	client *grpc.ClientConn
+	cancel context.CancelFunc
 }
 
 func (c *grpcConn) Close() error {
 	if c.closeOnce() {
+		if c.cancel != nil {
+			c.cancel()
+		}
 		c.client.Close()
 	}
 	return nil

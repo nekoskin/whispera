@@ -3,11 +3,6 @@ package config
 import (
 	"context"
 	"fmt"
-	"github.com/nekoskin/whispera/common/fsown"
-	"github.com/nekoskin/whispera/common/runtime/base"
-	"github.com/nekoskin/whispera/common/runtime/events"
-	"github.com/nekoskin/whispera/common/runtime/interfaces"
-	"github.com/nekoskin/whispera/common/targetguard"
 	"log"
 	"net"
 	"os"
@@ -16,6 +11,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nekoskin/whispera/common/fsown"
+	"github.com/nekoskin/whispera/common/runtime/base"
+	"github.com/nekoskin/whispera/common/runtime/events"
+	"github.com/nekoskin/whispera/common/runtime/interfaces"
+	"github.com/nekoskin/whispera/common/targetguard"
 
 	"gopkg.in/yaml.v3"
 )
@@ -105,14 +106,16 @@ type SniffingConfig struct {
 }
 
 type WhisperaConfig struct {
-	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	ListenAddr     string `yaml:"listen_addr" json:"listen_addr"`
-	BackendH2CAddr string `yaml:"backend_h2c_addr" json:"backend_h2c_addr"`
+	Enabled         bool   `yaml:"enabled" json:"enabled"`
+	ListenAddr      string `yaml:"listen_addr" json:"listen_addr"`
+	PlainListenAddr string `yaml:"plain_listen_addr" json:"plain_listen_addr"`
 	TLSCert        string `yaml:"tls_cert" json:"tls_cert"`
 	TLSKey         string `yaml:"tls_key" json:"tls_key"`
 	Domain         string `yaml:"domain" json:"domain"`
 	ACMEDir        string `yaml:"acme_dir" json:"acme_dir"`
-	DecoyOrigin    string `yaml:"decoy_origin" json:"decoy_origin"`
+	DecoyOrigin     string `yaml:"decoy_origin" json:"decoy_origin"`
+	DecoyDir        string `yaml:"decoy_dir" json:"decoy_dir"`
+	HTTPPollPath    string `yaml:"http_poll_path" json:"http_poll_path"`
 	Secret         string `yaml:"secret" json:"secret"`
 	QUICListenAddr string `yaml:"quic_listen_addr" json:"quic_listen_addr"`
 	ExtraPorts     []int  `yaml:"extra_ports,omitempty" json:"extra_ports,omitempty"`

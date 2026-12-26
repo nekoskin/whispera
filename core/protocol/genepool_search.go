@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nekoskin/whispera/core/asn_bypass"
+	"github.com/nekoskin/whispera/core/protocol/fingerprint"
 )
 
 const (
@@ -167,6 +168,22 @@ func (s *GenePool) seedPop() []*geneStat {
 	return pop
 }
 
+func (s *GenePool) SeedPriority(netKey string, g Gene) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	np := s.netLocked(netKey)
+	g = s.clampGene(g)
+	if existing := findGene(np.Pop, g); existing != nil {
+		if existing.EMARate < geneEMAInit+0.15 {
+			existing.EMARate = geneEMAInit + 0.15
+		}
+		return
+	}
+	np.Pop = append([]*geneStat{{Gene: g, EMARate: geneEMAInit + 0.15}}, np.Pop...)
+	prunePop(np)
+	s.rev++
+}
+
 func (s *GenePool) HasWinner(netKey string) (Gene, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,11 +201,29 @@ func (s *GenePool) HasWinner(netKey string) (Gene, bool) {
 	return Gene{}, false
 }
 
+type GeneGuide struct {
+	ScoreGene   func(Gene) float64
+	Diag        CensorClass
+	DiagConf    float64
+	Shape       ShapingAdvice
+	Synthesized *Gene
+}
+
 func (s *GenePool) Select() Gene {
 	return s.SelectGuided(defaultGeneNet, nil)
 }
 
 func (s *GenePool) SelectGuided(netKey string, scoreArm func(arm int) float64) Gene {
+	var guide GeneGuide
+	if scoreArm != nil {
+		guide.ScoreGene = func(g Gene) float64 {
+			return scoreArm(GeneArm(g, s.idents))
+		}
+	}
+	return s.SelectWithGuide(netKey, guide)
+}
+
+func (s *GenePool) SelectWithGuide(netKey string, guide GeneGuide) Gene {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	np := s.netLocked(netKey)
@@ -196,8 +231,15 @@ func (s *GenePool) SelectGuided(netKey string, scoreArm func(arm int) float64) G
 		return s.clampGene(best.Gene)
 	}
 
-	candidates := make([]Gene, 0, geneCandidates+len(np.Pop))
+	candidates := make([]Gene, 0, geneCandidates+len(np.Pop)+1)
 	seen := map[Gene]bool{}
+	if guide.Synthesized != nil {
+		sg := s.clampGene(*guide.Synthesized)
+		if existing := findGene(np.Pop, sg); existing == nil || existing.Total == 0 {
+			seen[sg] = true
+			candidates = append(candidates, sg)
+		}
+	}
 	for _, e := range np.Pop {
 		if e.Total == 0 {
 			g := s.clampGene(e.Gene)
@@ -232,10 +274,16 @@ func (s *GenePool) SelectGuided(netKey string, scoreArm func(arm int) float64) G
 	for _, c := range candidates {
 		prior := symptomPrior(c, np.Symptoms)
 		neural := 0.5
-		if scoreArm != nil {
-			neural = scoreArm(GeneArm(c, s.idents))
+		if guide.ScoreGene != nil {
+			neural = guide.ScoreGene(c)
 		}
-		sc := 0.55*prior + 0.45*neural + s.rng.Float64()*0.03
+		diagScore := 0.5
+		if guide.Diag != CensorNone && guide.DiagConf >= 0.50 {
+			aff := geneClassAffinity(guide.Diag, c)
+			diagScore = (1-guide.DiagConf)*0.5 + guide.DiagConf*aff
+		}
+		shapeBonus := shapingPrior(c, guide.Shape)
+		sc := 0.35*prior + 0.45*neural + 0.20*diagScore + shapeBonus + s.rng.Float64()*0.03
 		if sc > bestScore {
 			bestScore = sc
 			bestCand = c
@@ -246,6 +294,22 @@ func (s *GenePool) SelectGuided(netKey string, scoreArm func(arm int) float64) G
 		np.Pop = append(np.Pop, &geneStat{Gene: bestCand, EMARate: geneEMAInit})
 	}
 	return bestCand
+}
+
+func shapingPrior(g Gene, shape ShapingAdvice) float64 {
+	bonus := 0.0
+	if shape.Padding && g.PadToMSS {
+		bonus += 0.05
+	} else if !shape.Padding && shape.PadProb > 0 && shape.PadProb < 0.30 && !g.PadToMSS {
+		bonus += 0.03
+	}
+	if shape.PauseMs > 0 {
+		diff := math.Abs(float64(g.PauseMs-shape.PauseMs)) / float64(geneMaxPause)
+		bonus += 0.05 * (1 - diff)
+	} else if shape.PauseNorm > 0 && shape.PauseNorm < 0.15 && g.PauseMs == 0 {
+		bonus += 0.03
+	}
+	return bonus
 }
 
 func (s *GenePool) Observe(g Gene, alive bool) {
@@ -535,11 +599,7 @@ func (s *GenePool) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := AtomicWriteFile(path, data, 0o600); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -549,12 +609,8 @@ func (s *GenePool) Save(path string) error {
 }
 
 func (s *GenePool) Load(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
 	var snap genePoolSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
+	if err := ReadJSONWithBackup(path, &snap); err != nil {
 		return err
 	}
 	if snap.Nets == nil {
@@ -615,5 +671,22 @@ func SaveGenePool(path string) error {
 }
 
 func LoadGenePool(path string) error {
-	return SharedGenePool(1).Load(path)
+	return SharedGenePool(fingerprint.PresetCount()).Load(path)
+}
+
+func (s *GenePool) Reset() {
+	s.mu.Lock()
+	s.nets = map[string]*netGenePool{}
+	s.rev++
+	s.saved = s.rev
+	s.mu.Unlock()
+}
+
+func ResetGenePool() {
+	sharedGenesMu.Lock()
+	p := sharedGenes
+	sharedGenesMu.Unlock()
+	if p != nil {
+		p.Reset()
+	}
 }

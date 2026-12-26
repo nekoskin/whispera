@@ -360,8 +360,14 @@ func TestDroppedHelloHoldsItsFingerprintUntilOneGetsThrough(t *testing.T) {
 	}
 	now = now.Add(helloBurstWindow)
 	hello(protocol.HandshakeIncomplete, dropped)
+	if _, held := g.heldFingerprint("net"); held {
+		t.Fatal("a single dropped hello must not immediately lock the fingerprint")
+	}
+	for range helloChainSafe - 1 {
+		hello(protocol.HandshakeIncomplete, dropped)
+	}
 	if got, held := g.heldFingerprint("net"); !held || got != dropped {
-		t.Fatalf("a hello dropped after a quiet pause should hold its fingerprint, post-quantum setting included: got %+v held=%v", got, held)
+		t.Fatalf("repeated dropped hellos should hold their fingerprint, post-quantum setting included: got %+v held=%v", got, held)
 	}
 	now = now.Add(escalatedFreezeSpan / 2)
 	hello(protocol.HandshakeIncomplete, rotated)
@@ -372,7 +378,9 @@ func TestDroppedHelloHoldsItsFingerprintUntilOneGetsThrough(t *testing.T) {
 	if _, held := g.heldFingerprint("net"); held {
 		t.Fatal("the fingerprint stayed held after a hello got through")
 	}
-	hello(protocol.HandshakeIncomplete, rotated)
+	for range helloChainSafe {
+		hello(protocol.HandshakeIncomplete, rotated)
+	}
 	now = now.Add(escalatedFreezeSpan)
 	if _, held := g.heldFingerprint("net"); held {
 		t.Fatalf("the fingerprint stayed held past the %s escalated freeze", escalatedFreezeSpan)
@@ -413,10 +421,13 @@ func TestReleaseHoldUnlocksExhaustedFingerprint(t *testing.T) {
 	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
-	m := startHellos(t, g, "net", 1)[0]
-	g.settle("net", m, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 4})
+	for range helloChainSafe {
+		m := startHellos(t, g, "net", 1)[0]
+		g.settle("net", m, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 4})
+		now = now.Add(helloChainGap + helloChainSlack)
+	}
 	if _, held := g.heldFingerprint("net"); !held {
-		t.Fatal("expected fingerprint to be held after silent drop")
+		t.Fatal("expected fingerprint to be held after repeated silent drops")
 	}
 	g.releaseHold("net")
 	if _, held := g.heldFingerprint("net"); held {
@@ -431,11 +442,13 @@ func TestStaleConcurrentDialDoesNotRelockAfterReleaseHold(t *testing.T) {
 	g := newChainGate()
 	now := time.Now()
 	g.now = func() time.Time { return now }
-	marks := startHellos(t, g, "net", 2)
+	marks := startHellos(t, g, "net", helloChainSafe+1)
 	dead := helloFingerprint{preset: 4, dropPQ: true}
-	g.settle("net", marks[0], protocol.HandshakeIncomplete, false, dead)
+	for i := 0; i < helloChainSafe; i++ {
+		g.settle("net", marks[i], protocol.HandshakeIncomplete, false, dead)
+	}
 	g.releaseHold("net")
-	g.settle("net", marks[1], protocol.HandshakeIncomplete, false, dead)
+	g.settle("net", marks[helloChainSafe], protocol.HandshakeIncomplete, false, dead)
 	if _, held := g.heldFingerprint("net"); held {
 		t.Fatal("stale dial started before releaseHold re-locked the held fingerprint")
 	}
@@ -443,10 +456,13 @@ func TestStaleConcurrentDialDoesNotRelockAfterReleaseHold(t *testing.T) {
 		t.Fatalf("stale dial incremented dropped to %d", g.net("net").dropped)
 	}
 	now = now.Add(helloChainGap + helloChainSlack)
-	next := startHellos(t, g, "net", 1)[0]
-	g.settle("net", next, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 0})
+	for range helloChainSafe {
+		next := startHellos(t, g, "net", 1)[0]
+		g.settle("net", next, protocol.HandshakeIncomplete, false, helloFingerprint{preset: 0})
+		now = now.Add(helloChainGap + helloChainSlack)
+	}
 	if got, held := g.heldFingerprint("net"); !held || got.preset != 0 {
-		t.Fatalf("new dial after releaseHold should hold its own fingerprint, got %+v held=%v", got, held)
+		t.Fatalf("new dials after releaseHold should hold their own fingerprint, got %+v held=%v", got, held)
 	}
 }
 

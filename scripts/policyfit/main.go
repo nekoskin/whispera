@@ -2,15 +2,20 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nekoskin/whispera/core/protocol"
@@ -78,7 +83,20 @@ func main() {
 	noveltyAlarm := flag.Float64("novelty-alarm", protocol.NoveltyFalseAlarm, "Share of failed dials under blocks the net trained on that may cross the packet distance bar; the bar is the conformal threshold over the validation dials at this level")
 	corpus := flag.String("corpus", "", "Harvested mechanism dataset (dataset.jsonl); its grounded rows set a real-world prevalence prior over the simulated mechanisms, blended into the adversary weights")
 	corpusShare := flag.Float64("corpus-share", corpusShareDefault, "Weight of the corpus prevalence prior against the self-play regret weights")
+	otaOut := flag.String("ota-out", "", "Write a signed gzipped OTA weights bundle here")
+	otaVersion := flag.Uint("ota-version", 1, "Monotonic OTA bundle version")
+	otaSignKey := flag.String("ota-sign-key", "", "Hex-encoded Ed25519 private key (or 'gen' to generate a new pair)")
+	swarmSnap := flag.String("swarm-snap", "", "Optional SwarmDistillSnapshot JSON file to distill into the policy before OTA/export")
+	swarmAlpha := flag.Float64("swarm-alpha", 0.25, "Federated Swarm distillation blend factor (0..1)")
 	flag.Parse()
+	if *otaOut != "" && *traces == "" && *trainer == "" {
+		pol := protocol.ShippedPolicy()
+		if *swarmSnap != "" {
+			pol = applySwarmDistillation(*swarmSnap, *swarmAlpha, pol)
+		}
+		writeOTABundle(*otaOut, uint32(*otaVersion), *otaSignKey, pol)
+		return
+	}
 	heldRegimes := map[string]bool{}
 	for _, name := range strings.Split(*holdoutRegime, ",") {
 		if name = strings.TrimSpace(name); name != "" {
@@ -171,13 +189,8 @@ func main() {
 			reportNovelty("held-out stand", fitted, relianceDocs(*reliance))
 		}
 		reportNovelty("held-out regimes "+*holdoutRegime, fitted, heldDocs)
-		src, err := fitted.GoSource()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "policyfit: %v\n", err)
-			os.Exit(1)
-		}
 		if *out != "" {
-			writeWeights(*out, src)
+			exportFittedWeights(*out, fitted)
 		}
 		return
 	}
@@ -223,6 +236,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "policyfit: %v\n", err)
 		os.Exit(1)
 	}
+	if *candidate != "" {
+		exportFittedWeights(*candidate, fitted)
+	}
 	fmt.Printf("best step %d of %d, blocked validation log-loss %.5f, simulated validation log-loss %.5f\n", r.BestStep, r.Steps, r.ValLoss, r.SyntheticValLoss)
 	fmt.Printf("held-out log-loss of the weights shipped now: %.5f\n", r.ShippedLoss)
 	reportClosedLoop("shipped", protocol.ShippedPolicy(), *seed, *evalEpisodes, *fixedArm)
@@ -243,18 +259,12 @@ func main() {
 	fmt.Printf("packet Gaussians: %s\n", fitted.NoveltySummary())
 	reportNovelty("held-out trace", fitted, test)
 	reportNovelty("held-out regimes "+*holdoutRegime, fitted, heldDocs)
-	src, err := fitted.GoSource()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "policyfit: %v\n", err)
-		os.Exit(1)
-	}
-	if *candidate != "" {
-		writeWeights(*candidate, src)
-	}
 	sweepStart := time.Now().UTC().Truncate(7 * 24 * time.Hour)
 	shippedStuck := protocol.ShippedPolicy().ForgedResetStuckHours(sweepStart)
 	stuck := fitted.ForgedResetStuckHours(sweepStart)
 	fmt.Printf("behaviour: after a forged reset on its best arm the net keeps that arm in %d of %d hours of the week (shipped weights: %d)\n", len(stuck), 7*24, len(shippedStuck))
+	bench := protocol.EvaluatePolicyBenchmark(fitted)
+	fmt.Print(bench.Summary())
 	if !r.Better() {
 		fmt.Println("verdict: keep the current weights, the net did not beat the baselines")
 		return
@@ -263,10 +273,91 @@ func main() {
 		fmt.Println("verdict: keep the current weights, the net stays on an arm the wire proved blocked")
 		return
 	}
-	fmt.Println("verdict: the fitted weights beat the baselines")
-	if *out != "" {
-		writeWeights(*out, src)
+	if !bench.Passed {
+		fmt.Println("verdict: keep the current weights, regression benchmark gate failed")
+		return
 	}
+	if *swarmSnap != "" {
+		fitted = applySwarmDistillation(*swarmSnap, *swarmAlpha, fitted)
+	}
+	fmt.Println("verdict: the fitted weights beat the baselines and passed all benchmark gates")
+	if *out != "" {
+		exportFittedWeights(*out, fitted)
+	}
+	if *otaOut != "" {
+		writeOTABundle(*otaOut, uint32(*otaVersion), *otaSignKey, fitted)
+	}
+}
+
+func applySwarmDistillation(path string, alpha float64, base protocol.FittedPolicy) protocol.FittedPolicy {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policyfit: read swarm-snap: %v\n", err)
+		os.Exit(1)
+	}
+	var snap protocol.SwarmDistillSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		fmt.Fprintf(os.Stderr, "policyfit: parse swarm-snap: %v\n", err)
+		os.Exit(1)
+	}
+	distilled, rep, err := protocol.DistillSwarmIntoPolicy(base, snap, alpha)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policyfit: distill swarm: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("federated distillation: %d buckets, %d contributors, %d LoRAs, %d arms updated\n",
+		rep.BucketsUsed, rep.Contributors, rep.LoRAsDistill, rep.ArmsUpdated)
+	return distilled
+}
+
+func exportFittedWeights(path string, f protocol.FittedPolicy) {
+	var data []byte
+	var err error
+	if strings.HasSuffix(strings.ToLower(path), ".bin") {
+		data, err = f.BinaryWeights()
+	} else {
+		data, err = f.GoSource()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policyfit: %v\n", err)
+		os.Exit(1)
+	}
+	writeWeights(path, data)
+}
+
+func writeOTABundle(path string, version uint32, keyHex string, f protocol.FittedPolicy) {
+	var priv ed25519.PrivateKey
+	if strings.EqualFold(strings.TrimSpace(keyHex), "gen") {
+		pub, p, err := ed25519.GenerateKey(crand.Reader)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "policyfit: ota keygen: %v\n", err)
+			os.Exit(1)
+		}
+		priv = p
+		fmt.Printf("ota public key:  %s\n", hex.EncodeToString(pub))
+		fmt.Printf("ota private key: %s\n", hex.EncodeToString(priv))
+	} else {
+		raw, err := hex.DecodeString(strings.TrimSpace(keyHex))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "policyfit: ota key hex: %v\n", err)
+			os.Exit(1)
+		}
+		switch len(raw) {
+		case ed25519.SeedSize:
+			priv = ed25519.NewKeyFromSeed(raw)
+		case ed25519.PrivateKeySize:
+			priv = ed25519.PrivateKey(raw)
+		default:
+			fmt.Fprintf(os.Stderr, "policyfit: ota key must be %d or %d bytes\n", ed25519.SeedSize, ed25519.PrivateKeySize)
+			os.Exit(1)
+		}
+	}
+	bundle, err := protocol.SignOTABundle(f, version, priv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policyfit: sign ota: %v\n", err)
+		os.Exit(1)
+	}
+	writeWeights(path, bundle)
 }
 
 func loadStand(stand, standRegimes string, heldRegimes map[string]bool) (map[string][]protocol.PolicyDial, [][]protocol.PolicyStep) {
@@ -447,14 +538,15 @@ func timeCut(groups map[string][]protocol.PolicyDial, testShare float64) int64 {
 }
 
 type mechanism struct {
-	name    string
-	kills   func(arm int) bool
-	verdict protocol.WireVerdict
-	live    float64
-	spares  func(arm int) bool
-	slow    float64
-	loss    float64
-	short   bool
+	name      string
+	kills     func(arm int) bool
+	verdict   protocol.WireVerdict
+	live      float64
+	spares    func(arm int) bool
+	slow      float64
+	loss      float64
+	short     bool
+	freezeCap int64
 }
 
 type regime struct {
@@ -463,23 +555,31 @@ type regime struct {
 }
 
 type simEnv struct {
-	rng        *rand.Rand
-	presets    int
-	fragmented bool
-	blindWire  bool
-	noise      float64
-	connect    time.Duration
-	regimes    []regime
+	rng           *rand.Rand
+	presets       int
+	fragmented    bool
+	blindWire     bool
+	noise         float64
+	connect       time.Duration
+	passport      protocol.NetPassport
+	regimes       []regime
+	circadian     bool
+	peakStartHour int
+	peakMechs     []mechanism
+	offPeakMechs  []mechanism
 }
 
 const (
 	simEpisodeDials    = 300
 	simNoneShare       = 0.4
+	simCircadianShare  = 0.35
 	simFragmentedShare = 0.8
 	simBlindShare      = 0.2
 	simNoiseMax        = 0.03
 	simMechsMax        = 3
 	simConnectJitter   = 0.5
+	simFreezeCapMin    = 12 << 10
+	simFreezeCapMax    = 192 << 10
 )
 
 var (
@@ -546,7 +646,9 @@ func (e *simEnv) catalog() []func() mechanism {
 			return mechanism{name: "burstfreeze", verdict: protocol.WireHelloDropped, short: true, kills: func(int) bool { return true }}
 		},
 		func() mechanism {
-			return mechanism{name: volumeFreeze, live: 0.3 + 0.7*rng.Float64(), spares: func(arm int) bool {
+			lo, hi := math.Log(float64(simFreezeCapMin)), math.Log(float64(simFreezeCapMax))
+			capBytes := int64(math.Exp(lo + rng.Float64()*(hi-lo)))
+			return mechanism{name: volumeFreeze, live: 0.3 + 0.7*rng.Float64(), freezeCap: capBytes, spares: func(arm int) bool {
 				return protocol.JointArmMigrates(arm, e.presets)
 			}}
 		},
@@ -603,16 +705,50 @@ func pickMech(rng *rand.Rand, weights []float64, n int) int {
 	return n - 1
 }
 
+func randomSimPassport(rng *rand.Rand, connect time.Duration) protocol.NetPassport {
+	switch rng.Intn(4) {
+	case 0:
+		return protocol.NetPassport{IPv6: false, Mobile: false, ServerTTL: 52 + rng.Intn(5), MSS: 1460, Window: 65160, BaseRTT: connect}
+	case 1:
+		return protocol.NetPassport{IPv6: false, Mobile: true, ServerTTL: 48 + rng.Intn(7), MSS: 1360 + rng.Intn(41), Window: 65535, BaseRTT: max(connect, 60*time.Millisecond)}
+	case 2:
+		return protocol.NetPassport{IPv6: true, Mobile: false, ServerTTL: 54 + rng.Intn(7), MSS: 1440, Window: 65160, BaseRTT: connect}
+	default:
+		return protocol.NetPassport{IPv6: false, Mobile: false, ServerTTL: 50 + rng.Intn(6), MSS: 1420, Window: 32768, BaseRTT: connect}
+	}
+}
+
 func newSimEnv(rng *rand.Rand, startMs, endMs int64, holdout map[string]bool, weights []float64) *simEnv {
+	connect := logUniform(rng, simConnectLo, simConnectHi)
 	e := &simEnv{
 		rng:        rng,
 		presets:    fingerprint.PresetCount(),
 		fragmented: rng.Float64() < simFragmentedShare,
 		blindWire:  rng.Float64() < simBlindShare,
 		noise:      simNoiseMax * rng.Float64(),
-		connect:    logUniform(rng, simConnectLo, simConnectHi),
+		connect:    connect,
+		passport:   randomSimPassport(rng, connect),
 	}
 	catalog := e.catalog()
+	if rng.Float64() < simCircadianShare {
+		e.circadian = true
+		e.peakStartHour = rng.Intn(24)
+		for len(e.peakMechs) < 1+rng.Intn(2) {
+			m := catalog[pickMech(rng, weights, len(catalog))]()
+			if holdout[m.name] {
+				continue
+			}
+			e.peakMechs = append(e.peakMechs, m)
+		}
+		if rng.Float64() < 0.25 {
+			m := catalog[pickMech(rng, weights, len(catalog))]()
+			if !holdout[m.name] {
+				e.offPeakMechs = []mechanism{m}
+			}
+		}
+		e.regimes = []regime{{mechs: e.offPeakMechs, until: endMs}}
+		return e
+	}
 	for at := startMs; at < endMs; {
 		var mechs []mechanism
 		short := false
@@ -670,27 +806,54 @@ func mechWeightLine(w []float64) string {
 func adversaryWeights(f protocol.FittedPolicy, seed int64, episodes int) []float64 {
 	arms := protocol.JointArmCount(fingerprint.PresetCount())
 	w := make([]float64, simMechCount)
+	type job struct{ idx, ep int }
+	jobs := make(chan job, simMechCount*episodes)
 	for idx := 0; idx < simMechCount; idx++ {
-		var policy, oracle, dials float64
 		for i := 0; i < episodes; i++ {
-			s := seed + int64(idx*7919+i)
-			timesRng := rand.New(rand.NewSource(s))
-			start := simStart(timesRng)
-			times := simTimes(timesRng, start, simEpisodeDials)
-			end := times[len(times)-1] + 1
-			mk := func() *simEnv { return newSimEnvOne(rand.New(rand.NewSource(s+104729)), start, end, idx) }
-			res := f.PlayEpisode(mk(), times)
-			policy += float64(res.Alive)
-			dials += float64(res.Dials)
-			env := mk()
-			for _, at := range times {
-				if n, l := env.Dial(env.survivor(at, arms), at); n.Alive && !l {
-					oracle++
-				}
-			}
+			jobs <- job{idx, i}
 		}
-		if dials > 0 {
-			w[idx] = math.Max((oracle-policy)/dials, 0)
+	}
+	close(jobs)
+	var mu sync.Mutex
+	policy := make([]float64, simMechCount)
+	oracle := make([]float64, simMechCount)
+	dials := make([]float64, simMechCount)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := 0; wi < workers; wi++ {
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				s := seed + int64(j.idx*7919+j.ep)
+				timesRng := rand.New(rand.NewSource(s))
+				start := simStart(timesRng)
+				times := simTimes(timesRng, start, simEpisodeDials)
+				end := times[len(times)-1] + 1
+				mk := func() *simEnv { return newSimEnvOne(rand.New(rand.NewSource(s+104729)), start, end, j.idx) }
+				res := f.PlayEpisode(mk(), times)
+				env := mk()
+				var or float64
+				for _, at := range times {
+					if n, l := env.Dial(env.survivor(at, arms), at); n.Alive && !l {
+						or++
+					}
+				}
+				mu.Lock()
+				policy[j.idx] += float64(res.Alive)
+				dials[j.idx] += float64(res.Dials)
+				oracle[j.idx] += or
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	for idx := 0; idx < simMechCount; idx++ {
+		if dials[idx] > 0 {
+			w[idx] = math.Max((oracle[idx]-policy[idx])/dials[idx], 0)
 		}
 	}
 	floor := 0.0
@@ -798,6 +961,14 @@ func blendCorpus(adv, prior []float64, share float64) []float64 {
 }
 
 func (e *simEnv) regimeAt(atMs int64) regime {
+	if e.circadian {
+		h := time.UnixMilli(atMs).UTC().Hour()
+		delta := (h - e.peakStartHour + 24) % 24
+		if delta < 6 {
+			return regime{mechs: e.peakMechs}
+		}
+		return regime{mechs: e.offPeakMechs}
+	}
 	for _, r := range e.regimes {
 		if atMs < r.until {
 			return r
@@ -842,8 +1013,13 @@ func (e *simEnv) Dial(arm int, atMs int64) (protocol.DialNote, bool) {
 	}
 	liveDeath := false
 	diedOf := ""
+	var diedCap int64
+	throttled := false
 	for _, m := range e.regimeAt(atMs).mechs {
 		note.Slow += m.slow
+		if m.name == "throttle" {
+			throttled = true
+		}
 		if !note.Alive {
 			continue
 		}
@@ -852,6 +1028,9 @@ func (e *simEnv) Dial(arm int, atMs int64) (protocol.DialNote, bool) {
 		} else if e.rng.Float64() < m.live && !m.spared(arm) {
 			liveDeath = true
 			diedOf = m.name
+			if m.freezeCap > 0 {
+				diedCap = m.freezeCap
+			}
 		}
 	}
 	if note.Alive && e.rng.Float64() < e.noise {
@@ -862,11 +1041,230 @@ func (e *simEnv) Dial(arm int, atMs int64) (protocol.DialNote, bool) {
 		note.Wire = protocol.WireNoSignature
 	} else {
 		note.Measure = simBank.measure(e.rng, killer, arm, note.Alive, note.Measure.Connect)
+		if len(note.Measure.Packets) == 0 {
+			note.Measure.Packets = synthPackets(e.rng, killer, arm, e.presets, note.Alive, note.Measure.Connect)
+		}
 		if liveDeath {
 			note.Measure.Tail = simBank.tail(e.rng, diedOf)
+			if len(note.Measure.Tail) == 0 {
+				note.Measure.Tail = synthTail(e.rng, diedOf, diedCap)
+			}
+			if diedCap > 0 {
+				jitter := 0.9 + 0.2*e.rng.Float64()
+				note.Measure.LiveDown = int64(float64(diedCap) * jitter)
+				note.Measure.LiveFor = time.Duration(1500+e.rng.Intn(8000)) * time.Millisecond
+			}
+		}
+	}
+	if note.Alive && !liveDeath {
+		if throttled {
+			lo, hi := math.Log(18<<10), math.Log(110<<10)
+			note.Measure.GoodputBps = int64(math.Exp(lo + e.rng.Float64()*(hi-lo)))
+		} else {
+			lo, hi := math.Log(600<<10), math.Log(8<<20)
+			if e.passport.Mobile {
+				lo, hi = math.Log(300<<10), math.Log(3<<20)
+			}
+			note.Measure.GoodputBps = int64(math.Exp(lo + e.rng.Float64()*(hi-lo)))
 		}
 	}
 	return note, liveDeath
+}
+
+func mechCensorClass(name string) protocol.CensorClass {
+	switch name {
+	case "statelesssni":
+		return protocol.CensorStatelessSNI
+	case "bighello":
+		return protocol.CensorBigHello
+	case "fingerprint", "rstrewrite", "draincut":
+		return protocol.CensorFingerprint
+	case "fragdetect":
+		return protocol.CensorFragDetect
+	case "burstfreeze", "ipban":
+		return protocol.CensorBurstFreeze
+	case volumeFreeze, "livereset", "connlimit":
+		return protocol.CensorVolumeCap
+	case "voicetiming", "throttle":
+		return protocol.CensorVoiceTiming
+	default:
+		return protocol.CensorNone
+	}
+}
+
+func mechShape(name string) [3]float64 {
+	switch name {
+	case "voicetiming":
+		return [3]float64{1.0, 0.85, 0.0}
+	case "throttle":
+		return [3]float64{0.3, 1.0, 0.2}
+	case "burstfreeze", "ipban":
+		return [3]float64{0.0, 0.5, 0.65}
+	case "statelesssni":
+		return [3]float64{0.0, 0.2, 0.35}
+	case "fragdetect":
+		return [3]float64{0.0, 0.4, 0.5}
+	case "fingerprint", "rstrewrite", "draincut":
+		return [3]float64{0.0, 0.8, 0.15}
+	case volumeFreeze, "livereset", "connlimit":
+		return [3]float64{0.0, 0.2, 0.0}
+	default:
+		return [3]float64{0.0, 0.0, 0.0}
+	}
+}
+
+func mechCamo(name string) [3]float64 {
+	switch name {
+	case "voicetiming":
+		return [3]float64{0.85, 0.80, 0.75}
+	case "throttle":
+		return [3]float64{0.75, 0.75, 0.60}
+	case "fingerprint", "draincut", "rstrewrite":
+		return [3]float64{0.65, 0.60, 0.35}
+	case volumeFreeze, "burstfreeze":
+		return [3]float64{0.45, 0.20, 0.20}
+	case "statelesssni", "bighello", "fragdetect":
+		return [3]float64{0.15, 0.10, 0.0}
+	default:
+		return [3]float64{0.0, 0.0, 0.0}
+	}
+}
+
+func (e *simEnv) regimeKeyAt(atMs int64) string {
+	mechs := e.regimeAt(atMs).mechs
+	if len(mechs) == 0 {
+		return "none"
+	}
+	names := make([]string, len(mechs))
+	for i, m := range mechs {
+		names[i] = m.name
+	}
+	return strings.Join(names, "+")
+}
+
+func (e *simEnv) labelsAt(atMs int64) (diag protocol.CensorClass, capActive int8, capBytes int64, shape [3]float64, throttle int8, mode protocol.DataplaneMode, quicTarget int8, camo [3]float64) {
+	mechs := e.regimeAt(atMs).mechs
+	if len(mechs) == 0 {
+		return protocol.CensorNone, -1, 0, [3]float64{}, -1, protocol.ModeReuse, 1, [3]float64{}
+	}
+	diag = mechCensorClass(mechs[0].name)
+	capActive = -1
+	throttle = -1
+	mode = protocol.ModeReuse
+	quicTarget = 1
+	for _, m := range mechs {
+		if m.name == "throttle" {
+			throttle = 1
+			if mode == protocol.ModeReuse {
+				mode = protocol.ModeCap
+			}
+			quicTarget = -1
+		}
+		if m.name == "voicetiming" {
+			quicTarget = -1
+			if mode == protocol.ModeReuse {
+				mode = protocol.ModeCap
+			}
+		}
+		if m.name == "connlimit" || m.name == "burstfreeze" {
+			mode = protocol.ModeMux
+		}
+		if m.name == volumeFreeze && m.freezeCap > 0 {
+			capActive = 1
+			if capBytes == 0 || m.freezeCap < capBytes {
+				capBytes = m.freezeCap
+			}
+			diag = protocol.CensorVolumeCap
+			if mode != protocol.ModeMux {
+				mode = protocol.ModePrewarm
+			}
+		}
+		sh := mechShape(m.name)
+		for k := 0; k < 3; k++ {
+			if sh[k] > shape[k] {
+				shape[k] = sh[k]
+			}
+		}
+		cm := mechCamo(m.name)
+		for k := 0; k < 3; k++ {
+			if cm[k] > camo[k] {
+				camo[k] = cm[k]
+			}
+		}
+	}
+	return diag, capActive, capBytes, shape, throttle, mode, quicTarget, camo
+}
+
+func synthPackets(rng *rand.Rand, killer string, arm, presets int, alive bool, connect time.Duration) []protocol.WirePacket {
+	_, budget := protocol.JointArmParts(arm, presets)
+	dropPQ := protocol.JointArmDropPQ(arm, presets)
+	helloSize := 1420 + rng.Intn(350)
+	if dropPQ {
+		helloSize = 517 + rng.Intn(180)
+	}
+	serverTTL := 52
+	pkts := []protocol.WirePacket{
+		{Flags: protocol.WireSYN, TTL: 64, Window: 64240, MSS: 1460, WScale: 7, Options: protocol.WireOptWScale | protocol.WireOptSACK | protocol.WireOptTimestamps},
+		{Inbound: true, Flags: protocol.WireSYN | protocol.WireACK, TTL: serverTTL, Window: 65160, Gap: connect},
+		{Flags: protocol.WireACK, TTL: 64, Window: 502},
+		{Size: helloSize, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 502, Record: 22, RecLen: helloSize - 5, Records: budget, Hello: 1},
+	}
+	if alive {
+		return append(pkts,
+			protocol.WirePacket{Inbound: true, Size: 1380, Flags: protocol.WireACK, TTL: serverTTL, Window: 501, Record: 22, RecLen: 122, Gap: connect, Hello: 2},
+			protocol.WirePacket{Inbound: true, Size: 900 + rng.Intn(500), Flags: protocol.WireACK | protocol.WirePSH, TTL: serverTTL, Window: 501, Record: 23, RecLen: 2100},
+			protocol.WirePacket{Size: 80, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 501, Record: 20, RecLen: 1})
+	}
+	switch killer {
+	case "statelesssni":
+		forgedTTL := serverTTL + 10 + rng.Intn(8)
+		pkts = append(pkts, protocol.WirePacket{Inbound: true, Flags: protocol.WireRST | protocol.WireACK, TTL: forgedTTL, Window: 0, Gap: time.Duration(1+rng.Intn(6)) * time.Millisecond})
+	case "fingerprint", "rstrewrite":
+		pkts = append(pkts, protocol.WirePacket{Inbound: true, Flags: protocol.WireRST | protocol.WireACK, TTL: serverTTL, Window: 0, Gap: time.Duration(8+rng.Intn(30)) * time.Millisecond})
+	case "draincut":
+		pkts = append(pkts, protocol.WirePacket{Inbound: true, Size: 7, Flags: protocol.WireACK | protocol.WireFIN, TTL: serverTTL, Window: 501, Record: 21, RecLen: 2, Alert: 2, Gap: connect})
+	case "fragdetect":
+		pkts = append(pkts,
+			protocol.WirePacket{Size: 320, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 502, Record: 22, RecLen: 315, Records: budget, Gap: time.Millisecond},
+			protocol.WirePacket{Inbound: true, Flags: protocol.WireRST, TTL: serverTTL + 6, Window: 0, Gap: time.Duration(2+rng.Intn(10)) * time.Millisecond})
+	case "bighello":
+		for i := 0; i < 2; i++ {
+			pkts = append(pkts, protocol.WirePacket{Size: helloSize, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 502, Gap: time.Second << i, SeqGap: -int64(helloSize)})
+		}
+	default:
+		for i := 0; i < 1+rng.Intn(3); i++ {
+			pkts = append(pkts, protocol.WirePacket{Size: helloSize, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 502, Gap: time.Second << i, SeqGap: -int64(helloSize)})
+		}
+	}
+	return pkts
+}
+
+func synthTail(rng *rand.Rand, diedOf string, capBytes int64) []protocol.WirePacket {
+	serverTTL := 52
+	switch diedOf {
+	case volumeFreeze:
+		sz := 1400
+		if capBytes > 0 && capBytes < 20<<10 {
+			sz = 1200
+		}
+		return []protocol.WirePacket{
+			{Inbound: true, Size: sz, Flags: protocol.WireACK, TTL: serverTTL, Window: 501, Record: 23, RecLen: sz - 5, Gap: 15 * time.Millisecond},
+			{Inbound: true, Size: sz, Flags: protocol.WireACK | protocol.WirePSH, TTL: serverTTL, Window: 501, Record: 23, RecLen: sz - 5, Gap: 20 * time.Millisecond},
+			{Size: 120, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 501, Record: 23, RecLen: 115, Gap: time.Second},
+			{Size: 120, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 501, Record: 23, RecLen: 115, Gap: 2 * time.Second, SeqGap: -120},
+		}
+	case "voicetiming":
+		return []protocol.WirePacket{
+			{Size: 180, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 501, Record: 23, RecLen: 175, Gap: 20 * time.Millisecond},
+			{Size: 180, Flags: protocol.WireACK | protocol.WirePSH, TTL: 64, Window: 501, Record: 23, RecLen: 175, Gap: 20 * time.Millisecond},
+			{Inbound: true, Flags: protocol.WireRST | protocol.WireACK, TTL: serverTTL + 9, Window: 0, Gap: 5 * time.Millisecond},
+		}
+	default:
+		return []protocol.WirePacket{
+			{Inbound: true, Size: 640, Flags: protocol.WireACK | protocol.WirePSH, TTL: serverTTL, Window: 501, Record: 23, RecLen: 635, Gap: 40 * time.Millisecond},
+			{Inbound: true, Flags: protocol.WireRST, TTL: serverTTL, Window: 0, Gap: 30 * time.Millisecond},
+		}
+	}
 }
 
 type measureBank struct {
@@ -1086,7 +1484,11 @@ func simEpisode(rng *rand.Rand, holdout map[string]bool, weights []float64) []pr
 	}
 	steps := make([]protocol.PolicyStep, 0, len(times))
 	last, lastAlive := -1, false
-	for _, at := range times {
+	keys := make([]string, len(times))
+	for i, at := range times {
+		keys[i] = env.regimeKeyAt(at)
+	}
+	for i, at := range times {
 		arm := act(rng, env.fits, last, lastAlive)
 		note, liveDeath := env.Dial(arm, at)
 		outcome := protocol.DialHandshakeDead
@@ -1096,7 +1498,25 @@ func simEpisode(rng *rand.Rand, holdout map[string]bool, weights []float64) []pr
 		case note.Alive:
 			outcome = protocol.DialAlive
 		}
-		steps = append(steps, protocol.PolicyStep{Arm: arm, Outcome: outcome, Wire: note.Wire, AtMs: at, Slow: note.Slow, Measure: note.Measure})
+		diag, capActive, capBytes, shape, throttle, mode, quicTgt, camo := env.labelsAt(at)
+		shiftTgt := int8(-1)
+		for d := 1; d <= 3; d++ {
+			if (i-d >= 0 && keys[i-d] != keys[i]) || (i+d < len(keys) && keys[i+d] != keys[i]) {
+				shiftTgt = 1
+				break
+			}
+		}
+		gpSet := note.Measure.GoodputBps > 0
+		gpTgt := 0.0
+		if gpSet {
+			gpTgt = protocol.GoodputToNorm(note.Measure.GoodputBps)
+		}
+		steps = append(steps, protocol.PolicyStep{
+			Arm: arm, Outcome: outcome, Wire: note.Wire, AtMs: at, Slow: note.Slow, Measure: note.Measure, Net: env.passport,
+			Diag: diag, DiagSet: true, CapActive: capActive, CapBytes: capBytes, Shape: shape, ShapeSet: true,
+			Throttle: throttle, GoodputTarget: gpTgt, GoodputSet: gpSet,
+			ModeTarget: mode, ModeSet: true, QuicTarget: quicTgt, ShiftTarget: shiftTgt, CamoTarget: camo, CamoSet: true,
+		})
 		last, lastAlive = arm, outcome == protocol.DialAlive
 	}
 	return steps
@@ -1123,36 +1543,59 @@ type closedLoop struct {
 
 func evaluateClosedLoop(f protocol.FittedPolicy, seed int64, episodes, fixedArm int) closedLoop {
 	arms := protocol.JointArmCount(fingerprint.PresetCount())
-	var policy, oracle, fixed, dials float64
-	for i := 0; i < episodes; i++ {
-		episodeSeed := seed + int64(i)
-		build := func() (*simEnv, []int64) {
-			rng := rand.New(rand.NewSource(episodeSeed))
-			start := simStart(rng)
-			times := simTimes(rng, start, simEpisodeDials)
-			return newSimEnv(rng, start, times[len(times)-1]+1, nil, nil), times
-		}
-		env, times := build()
-		res := f.PlayEpisode(env, times)
-		policy += float64(res.Alive)
-		dials += float64(res.Dials)
+	type epRes struct{ policy, oracle, fixed, dials float64 }
+	results := make([]epRes, episodes)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > episodes && episodes > 0 {
+		workers = episodes
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := 0; wi < workers; wi++ {
+		go func(start int) {
+			defer wg.Done()
+			for i := start; i < episodes; i += workers {
+				episodeSeed := seed + int64(i)
+				build := func() (*simEnv, []int64) {
+					rng := rand.New(rand.NewSource(episodeSeed))
+					st := simStart(rng)
+					times := simTimes(rng, st, simEpisodeDials)
+					return newSimEnv(rng, st, times[len(times)-1]+1, nil, nil), times
+				}
+				env, times := build()
+				res := f.PlayEpisode(env, times)
+				r := epRes{policy: float64(res.Alive), dials: float64(res.Dials)}
 
-		env, times = build()
-		for _, at := range times {
-			if note, live := env.Dial(env.survivor(at, arms), at); note.Alive && !live {
-				oracle++
+				env, times = build()
+				for _, at := range times {
+					if note, live := env.Dial(env.survivor(at, arms), at); note.Alive && !live {
+						r.oracle++
+					}
+				}
+				env, times = build()
+				for _, at := range times {
+					arm := fixedArm
+					if !env.fits(arm) {
+						arm = env.survivor(at, arms)
+					}
+					if note, live := env.Dial(arm, at); note.Alive && !live {
+						r.fixed++
+					}
+				}
+				results[i] = r
 			}
-		}
-		env, times = build()
-		for _, at := range times {
-			arm := fixedArm
-			if !env.fits(arm) {
-				arm = env.survivor(at, arms)
-			}
-			if note, live := env.Dial(arm, at); note.Alive && !live {
-				fixed++
-			}
-		}
+		}(wi)
+	}
+	wg.Wait()
+	var policy, oracle, fixed, dials float64
+	for _, r := range results {
+		policy += r.policy
+		oracle += r.oracle
+		fixed += r.fixed
+		dials += r.dials
 	}
 	return closedLoop{Policy: policy / dials, Oracle: oracle / dials, Fixed: fixed / dials}
 }

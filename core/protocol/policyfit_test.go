@@ -76,16 +76,16 @@ func TestFitPolicyThroughTheTrainerBeatsTheBaselines(t *testing.T) {
 }
 
 func TestShippedWeightsAreWhatTheExporterWrites(t *testing.T) {
-	src, err := ShippedPolicy().GoSource()
+	bin, err := ShippedPolicy().BinaryWeights()
 	if err != nil {
 		t.Fatal(err)
 	}
-	shipped, err := os.ReadFile("policy_weights.go")
+	shipped, err := os.ReadFile("policy_weights.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(bytes.ReplaceAll(shipped, []byte("\r\n"), []byte("\n")), src) {
-		t.Fatal("policy_weights.go differs from what policyfit would export for the same weights; regenerate it with scripts/policyfit")
+	if !bytes.Equal(shipped, bin) {
+		t.Fatal("policy_weights.bin differs from what policyfit would export for the same weights; regenerate it with scripts/policyfit")
 	}
 }
 

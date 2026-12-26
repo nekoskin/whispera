@@ -165,6 +165,9 @@ func (c *camoConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			sni = parsed.sni
 		}
 		target := c.decoyAddr(sni)
+		if target == "" {
+			continue
+		}
 		newSess, serr := newDecoySession(c.PacketConn, addr, target)
 		if serr != nil {
 			continue

@@ -33,7 +33,9 @@ func safeGo(name string, fn func()) {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Error("PANIC in %s: %v\n%s", name, r, debug.Stack())
+				stack := debug.Stack()
+				stdlog.Printf("[Error] transport/tunnel: PANIC in %s: %v\n%s", name, r, stack)
+				log.Error("PANIC in %s: %v\n%s", name, r, stack)
 			}
 		}()
 		fn()
@@ -57,12 +59,20 @@ type Manager struct {
 	sm *tunnelStateMachine
 
 	smClient        *xmux.Client
+	smUDPClient     *xmux.Client
 	smMu            sync.Mutex
 	muxRefusals     atomic.Int32
 	muxRetries      atomic.Int32
 	muxRefusedFlows atomic.Int64
 	muxOverflowed   atomic.Bool
 	muxProven       atomic.Bool
+
+	// SYN-storm protection: bounds concurrent per-flow direct TCP dials and
+	// temporarily diverts bursts to stream-mux after repeated connect timeouts.
+	perFlowDialing  atomic.Int32
+	synFailStreak   atomic.Int32
+	synStormUntil   atomic.Int64
+	synStormLogged  atomic.Bool
 
 	overQUIC    fallback
 	overIPv6    fallback
@@ -71,15 +81,19 @@ type Manager struct {
 
 	idle idleSet
 
-	modes            modeSelector
-	prewarming       atomic.Bool
-	prewarmConns     int
-	prewarmKick      chan struct{}
-	stopped          chan struct{}
-	stopOnce         sync.Once
-	prewarmWanted    atomic.Int64
-	prewarmHeldUntil atomic.Int64
-	muxLastRead      atomic.Int64
+	modes                 modeSelector
+	prewarming            atomic.Bool
+	prewarmConns          int
+	prewarmKick           chan struct{}
+	stopped               chan struct{}
+	stopCtx               context.Context
+	stopCancel            context.CancelFunc
+	stopOnce              sync.Once
+	prewarmWanted         atomic.Int64
+	prewarmHeldUntil      atomic.Int64
+	muxLastRead           atomic.Int64
+	serverSupportsGrammar atomic.Bool
+	swarmSyncedAt         atomic.Int64
 
 	connMu    sync.RWMutex
 	sessionID uint32
@@ -203,12 +217,15 @@ func New(cfg *Config) (*Manager, error) {
 		return nil, err
 	}
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		Module:        base.NewModule(ModuleName, ModuleVersion, []string{"handshake.handler"}),
 		config:        cfg,
 		reconnectDone: make(chan struct{}),
 		prewarmKick:   make(chan struct{}, 1),
 		stopped:       make(chan struct{}),
+		stopCtx:       stopCtx,
+		stopCancel:    stopCancel,
 		prewarmConns:  DefaultPrewarmConns,
 	}
 	if cfg.ConnsSet {
@@ -257,7 +274,10 @@ func (m *Manager) Start() error {
 }
 
 func (m *Manager) Stop() error {
-	m.stopOnce.Do(func() { close(m.stopped) })
+	m.stopOnce.Do(func() {
+		close(m.stopped)
+		m.stopCancel()
+	})
 	m.Disconnect()
 	m.PublishEvent(events.EventTypeModuleStopped, nil)
 	return m.Module.Stop()
@@ -265,7 +285,7 @@ func (m *Manager) Stop() error {
 
 func (m *Manager) PreWarm() {
 	safeGo("PreWarm", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(m.stopCtx, 10*time.Second)
 		defer cancel()
 
 		_ = m.Connect(ctx)
@@ -277,7 +297,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 		return nil
 	}
 
-	m.Disconnect()
+	m.teardownResources()
 
 	return m.connectInternal(ctx, false)
 }
@@ -295,13 +315,19 @@ func (m *Manager) connectInternal(ctx context.Context, isRotation bool) error {
 	return m.connectPerFlow(ctx)
 }
 
-func (m *Manager) Disconnect() {
+func (m *Manager) teardownResources() {
 	m.idle.closeAll()
 	m.resetStreamMux()
-
+	if m.selector != nil {
+		m.selector.closeLane()
+	}
 	if m.killSwitch != nil {
 		m.killSwitch.Disable()
 	}
+}
+
+func (m *Manager) Disconnect() {
+	m.teardownResources()
 
 	m.setState(StateDisconnected)
 	m.PublishEvent("tunnel.disconnected", nil)
@@ -324,6 +350,7 @@ const reconnectFallbackAfterAttempts = 3
 type reconnectState struct {
 	originalTransport string
 	fellBackToAuto    bool
+	transportModified bool
 	zeroRTTSNI        string
 	zeroRTTTransport  string
 	delay             time.Duration
@@ -334,6 +361,7 @@ func (m *Manager) beginReconnect() (chan struct{}, *reconnectState) {
 	done := make(chan struct{})
 	m.connMu.Lock()
 	m.reconnectDone = done
+	origTransport := m.config.Transport
 	m.connMu.Unlock()
 
 	m.lastGoodMu.RLock()
@@ -341,7 +369,7 @@ func (m *Manager) beginReconnect() (chan struct{}, *reconnectState) {
 	m.lastGoodMu.RUnlock()
 
 	return done, &reconnectState{
-		originalTransport: m.config.Transport,
+		originalTransport: origTransport,
 		zeroRTTSNI:        sni,
 		zeroRTTTransport:  transport,
 		delay:             m.config.ReconnectInterval,
@@ -352,7 +380,8 @@ func (m *Manager) prepareAttempt(st *reconnectState) {
 	if st.attempts == reconnectFallbackAfterAttempts+1 &&
 		st.originalTransport != "" && st.originalTransport != "auto" && !st.fellBackToAuto {
 		st.fellBackToAuto = true
-		m.config.Transport = "auto"
+		st.transportModified = true
+		m.SetTransport("auto")
 	}
 
 	m.Disconnect()
@@ -362,6 +391,7 @@ func (m *Manager) prepareAttempt(st *reconnectState) {
 	if st.attempts == 1 && st.zeroRTTSNI != "" {
 		m.currentSNI = st.zeroRTTSNI
 		if st.zeroRTTTransport != "" {
+			st.transportModified = true
 			m.config.Transport = st.zeroRTTTransport
 		}
 		return
@@ -388,8 +418,8 @@ func (m *Manager) Reconnect(ctx context.Context) error {
 
 	done, st := m.beginReconnect()
 	defer func() {
-		if st.fellBackToAuto {
-			m.config.Transport = st.originalTransport
+		if st.transportModified {
+			m.SetTransport(st.originalTransport)
 		}
 		close(done)
 		atomic.StoreInt32(&m.reconnecting, 0)
@@ -445,7 +475,11 @@ func (m *Manager) Ready() <-chan struct{} { return m.sm.Ready() }
 
 func (m *Manager) GetSessionID() uint32 { return m.sessionID }
 
-func (m *Manager) OnStateChange(callback func(TunnelState)) { m.onStateChange = callback }
+func (m *Manager) OnStateChange(callback func(TunnelState)) {
+	m.connMu.Lock()
+	m.onStateChange = callback
+	m.connMu.Unlock()
+}
 
 func (m *Manager) setState(state TunnelState) { m.sm.Set(state) }
 
@@ -455,8 +489,11 @@ func (m *Manager) setError(err error) {
 }
 
 func (m *Manager) onStateTransition(old, new TunnelState) {
-	if m.onStateChange != nil {
-		m.onStateChange(new)
+	m.connMu.RLock()
+	cb := m.onStateChange
+	m.connMu.RUnlock()
+	if cb != nil {
+		cb(new)
 	}
 	m.PublishEvent("tunnel.state_changed", map[string]interface{}{
 		"old_state": old.String(),

@@ -31,7 +31,10 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
-const dialTimeout = 10 * time.Second
+// Per-attempt TCP connect timeout: allows two kernel SYN retransmits (~1s + 2s)
+// while leaving enough headroom inside the 10s SOCKS5 dial budget for dialWithRetry
+// to open a fresh socket if a single SYN is dropped.
+const dialTimeout = 3500 * time.Millisecond
 
 const handshakeTimeout = 3 * time.Second
 
@@ -39,7 +42,12 @@ const FastRotateHandshakeTimeout = 2500 * time.Millisecond
 
 var errHandshakeTimeout = errors.New("handshake timeout")
 
-const liveResetWindow = 8 * time.Second
+const (
+	liveResetWindow     = 8 * time.Second
+	activeBurstGap      = 500 * time.Millisecond
+	activeBurstMinDur   = 500 * time.Millisecond
+	activeBurstMinBytes = 16 << 10
+)
 
 type livenessConn struct {
 	net.Conn
@@ -63,6 +71,44 @@ type livenessConn struct {
 	fired         bool
 	ended         bool
 	frozen        *time.Timer
+
+	burstStart time.Time
+	burstLast  time.Time
+	burstBytes int64
+	bestDown   int64
+	bestDur    time.Duration
+}
+
+func (c *livenessConn) flushBurstLocked() {
+	if c.burstBytes >= activeBurstMinBytes && !c.burstStart.IsZero() {
+		if dur := c.burstLast.Sub(c.burstStart); dur >= activeBurstMinDur {
+			if c.bestDur == 0 || float64(c.burstBytes)/dur.Seconds() > float64(c.bestDown)/c.bestDur.Seconds() {
+				c.bestDown = c.burstBytes
+				c.bestDur = dur
+			}
+		}
+	}
+	c.burstStart = time.Time{}
+	c.burstLast = time.Time{}
+	c.burstBytes = 0
+}
+
+func (c *livenessConn) noteReadBurst(n int) {
+	now := time.Now()
+	c.mu.Lock()
+	if !c.established || c.ended {
+		c.mu.Unlock()
+		return
+	}
+	if !c.burstLast.IsZero() && now.Sub(c.burstLast) > activeBurstGap {
+		c.flushBurstLocked()
+	}
+	if c.burstStart.IsZero() {
+		c.burstStart = now
+	}
+	c.burstLast = now
+	c.burstBytes += int64(n)
+	c.mu.Unlock()
 }
 
 func (c *livenessConn) reportEnd(reset bool) {
@@ -75,10 +121,22 @@ func (c *livenessConn) reportEnd(reset bool) {
 		return
 	}
 	c.ended = true
+	c.flushBurstLocked()
 	dur := time.Since(c.establishedAt)
+	activeDown, activeDur := c.bestDown, c.bestDur
 	cb := c.onEnd
 	c.mu.Unlock()
-	cb(LiveEnd{Dur: dur, Moved: c.moved.Load(), Down: c.down.Load(), Reset: reset, Stalled: c.stalled.Load(), MidRecord: c.midRecord.Load(), Unanswered: c.unanswered.Load()})
+	cb(LiveEnd{
+		Dur:        dur,
+		ActiveDur:  activeDur,
+		ActiveDown: activeDown,
+		Moved:      c.moved.Load(),
+		Down:       c.down.Load(),
+		Reset:      reset,
+		Stalled:    c.stalled.Load(),
+		MidRecord:  c.midRecord.Load(),
+		Unanswered: c.unanswered.Load(),
+	})
 }
 
 func (c *livenessConn) watchVolume(b []byte, down int64) {
@@ -132,6 +190,7 @@ func (c *livenessConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.moved.Add(int64(n))
+		c.noteReadBurst(n)
 		c.watchVolume(b[:n], c.down.Add(int64(n)))
 	}
 	if err != nil {
@@ -446,16 +505,22 @@ func (d *clientDialer) dialRaw(ctx context.Context, network, addr string) (net.C
 	var rawConn net.Conn
 	var err error
 	start := time.Now()
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
 	if d.cfg.TCPDialer != nil {
-		rawConn, err = d.cfg.TCPDialer(ctx, network, addr)
+		rawConn, err = d.cfg.TCPDialer(dialCtx, network, addr)
 	} else {
 		dl := &net.Dialer{Timeout: dialTimeout, Control: d.cfg.Control}
-		rawConn, err = dl.DialContext(ctx, network, addr)
+		rawConn, err = dl.DialContext(dialCtx, network, addr)
 	}
 	if err != nil {
 		if d.cfg.OnConnectFail != nil {
 			latency := time.Since(start)
-			d.cfg.OnConnectFail(classifyHandshake(err, latency), connectSymptom(err), latency)
+			res := classifyHandshake(err, latency)
+			if errors.Is(ctx.Err(), context.Canceled) {
+				res = HandshakeLocal
+			}
+			d.cfg.OnConnectFail(res, connectSymptom(err), latency)
 		}
 		return nil, err
 	}
@@ -568,12 +633,21 @@ func (d *clientDialer) tlsHandshake(ctx context.Context, rawConn net.Conn, useSp
 	if (d.cfg != nil && d.cfg.DropECH) || fingerprint.DropECHEnabled() {
 		fingerprint.DropECH(spec)
 	}
-	if d.cfg != nil && d.cfg.PadToMSS {
+	if d.cfg != nil && (d.cfg.Scramble > 0 || d.cfg.PadTarget > 0) {
+		padTarget := d.cfg.PadTarget
+		if d.cfg.PadToMSS && padTarget < 1560 {
+			padTarget = 1560
+		}
+		fingerprint.ScrambleClientHello(spec, d.cfg.Scramble, padTarget)
+	} else if d.cfg != nil && d.cfg.PadToMSS {
 		fingerprint.PadClientHelloTo(spec, 1560)
 	}
 	if protos, ok := fingerprint.ForcedALPN(); ok {
 		fingerprint.SetALPN(spec, protos)
+	} else if d.cfg != nil && len(d.cfg.ALPN) > 0 {
+		fingerprint.SetALPN(spec, d.cfg.ALPN)
 	}
+	fingerprint.EnsurePSKLast(spec)
 	uConn := utls.UClient(rawConn, uCfg, utls.HelloCustom)
 	if err := uConn.ApplyPreset(spec); err != nil {
 		return nil, fmt.Errorf("whispera: apply fingerprint: %w", err)
@@ -673,21 +747,27 @@ func dialPerflow(ctx context.Context, d *clientDialer, sessionID []byte, token s
 	pre = append(pre, token...)
 	d.markEstablished()
 	logTransportMode("perflow")
-	return newPendingConn(uConn, pre, d.cfg.OpeningRecordCap), nil
+	return newPendingConnPoly(uConn, pre, d.cfg.OpeningRecordCap, d.cfg.OpeningSplit, d.cfg.OpeningJitter), nil
 }
 
 const pendingFlushAfter = 40 * time.Millisecond
 
 type pendingConn struct {
 	net.Conn
-	mu        sync.Mutex
-	pending   []byte
-	recordCap int
-	flush     *time.Timer
+	mu           sync.Mutex
+	pending      []byte
+	recordCap    int
+	openingSplit int
+	openingJit   int
+	flush        *time.Timer
 }
 
 func newPendingConn(c net.Conn, pending []byte, recordCap int) *pendingConn {
-	p := &pendingConn{Conn: c, pending: pending, recordCap: recordCap}
+	return newPendingConnPoly(c, pending, recordCap, 0, 0)
+}
+
+func newPendingConnPoly(c net.Conn, pending []byte, recordCap, split, jitter int) *pendingConn {
+	p := &pendingConn{Conn: c, pending: pending, recordCap: recordCap, openingSplit: split, openingJit: jitter}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.flush = time.AfterFunc(pendingFlushAfter, func() { _ = p.Flush() })
@@ -738,6 +818,43 @@ func (p *pendingConn) Flush() error {
 }
 
 func (p *pendingConn) writeCoalesced(data []byte, queued int) error {
+	// Polymorphic opening-flight masking: break up the coalesced perflow header
+	// + inner TLS ClientHello across variable-length TLS records with tiny random
+	// pacing so consecutive dials never share a fixed opening-packet signature.
+	if (p.openingSplit > 1 || p.openingJit > 0) && len(data) > 96 {
+		parts := p.openingSplit
+		if parts < 2 {
+			parts = 2
+		}
+		if parts > 5 {
+			parts = 5
+		}
+		jit := p.openingJit
+		if jit <= 0 {
+			jit = 48
+		}
+		rest := data
+		for i := 0; i < parts-1 && len(rest) > 48; i++ {
+			base := len(rest) / (parts - i)
+			sz := base + (int(time.Now().UnixNano()^(int64(i)*2654435761))%(2*jit+1) - jit)
+			if p.recordCap > 0 && sz > p.recordCap {
+				sz = p.recordCap
+			}
+			if sz < 24 {
+				sz = 24
+			}
+			if sz >= len(rest)-16 {
+				break
+			}
+			if _, err := p.Conn.Write(rest[:sz]); err != nil {
+				return err
+			}
+			rest = rest[sz:]
+			time.Sleep(time.Duration(1+(int(time.Now().UnixNano())&3)) * time.Millisecond)
+		}
+		_, err := p.Conn.Write(rest)
+		return err
+	}
 	for p.recordCap > 0 && queued > 0 && len(data) > p.recordCap {
 		if _, err := p.Conn.Write(data[:p.recordCap]); err != nil {
 			return err

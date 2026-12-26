@@ -33,6 +33,7 @@ type ConnectionKey struct {
 
 	WhisperaAddr     string `json:"whispera_addr,omitempty"`
 	WhisperaSNI      string `json:"whispera_sni,omitempty"`
+	HTTPPollPath     string `json:"poll_path,omitempty"`
 	WhisperaQUICAddr string `json:"whispera_quic_addr,omitempty"`
 	WhisperaIPv6     string `json:"whispera_ipv6,omitempty"`
 	WhisperaCertPin  string `json:"whispera_pin,omitempty"`
@@ -185,6 +186,9 @@ func parseWhisperaQueryKey(u *url.URL) (*ConnectionKey, error) {
 	if val := q.Get("front"); val != "" {
 		ck.DomainFrontHost = val
 	}
+	if val := q.Get("poll_path"); val != "" {
+		ck.HTTPPollPath = val
+	}
 	if val := q.Get("russian"); val != "" {
 		ck.RussianService = val
 	} else if val := q.Get("rs"); val != "" {
@@ -265,6 +269,8 @@ func (ck *ConnectionKey) ToClientConfig() *ClientConfig {
 		Transport:        ck.Transport,
 		WhisperaAddr:     whisperaAddr,
 		WhisperaSNI:      ck.WhisperaSNI,
+		FrontHost:        ck.DomainFrontHost,
+		HTTPPollPath:     ck.HTTPPollPath,
 		DropECH:          ck.DropECH,
 		WhisperaQUICAddr: ck.WhisperaQUICAddr,
 		WhisperaIPv6:     ck.WhisperaIPv6,
@@ -323,6 +329,17 @@ var transportRegistry = map[string]transportTraits{
 		primaryServer: func(ck *ConnectionKey) string {
 			if ck.ServerWS != "" {
 				return ck.ServerWS
+			}
+			return ck.ServerTCP
+		},
+	},
+	"http-poll": {
+		primaryServer: func(ck *ConnectionKey) string {
+			if ck.WhisperaAddr != "" {
+				return ck.WhisperaAddr
+			}
+			if ck.Server != "" {
+				return ck.Server
 			}
 			return ck.ServerTCP
 		},

@@ -112,10 +112,28 @@ func StreamMuxEnabled() bool { return os.Getenv("WHISPERA_STREAM_MUX") == "1" }
 
 func KeepAliveEnabled() bool { return os.Getenv("WHISPERA_KEEPALIVE") != "0" }
 
+type CamoProfile struct {
+	RecordCap   int               `json:"record_cap,omitempty"`
+	PadRatio    float64           `json:"pad_ratio,omitempty"`
+	DecoyMs     int               `json:"decoy_ms,omitempty"`
+	Mimic       MimicMode         `json:"mimic,omitempty"`
+	CustomMimic *MimicProfileSpec `json:"custom_mimic,omitempty"`
+	Grammar     WireGrammar       `json:"grammar,omitempty"`
+}
+
+func (p CamoProfile) Active() bool {
+	return p.RecordCap > 0 || p.PadRatio > 0 || p.DecoyMs > 0 || p.Mimic != MimicOff || p.CustomMimic != nil || p.Grammar != GrammarTLSClassic
+}
+
 type ConnLevers struct {
 	Migrate bool
 	Shaped  bool
 	Hold    bool
+	Camo    CamoProfile
+}
+
+func (a ConnLevers) MatchesBase(b ConnLevers) bool {
+	return a.Migrate == b.Migrate && a.Shaped == b.Shaped && a.Hold == b.Hold
 }
 
 type leverConn struct {

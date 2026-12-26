@@ -29,10 +29,17 @@ const (
 )
 
 type HelloShape struct {
-	SplitMode int
-	SplitPos  int
-	Records   int
-	PauseMs   int
+	SplitMode        int
+	SplitPos         int
+	Records          int
+	PauseMs          int
+	CutPoints        []int
+	PauseScheduleMs  []int
+	FirstChunkBytes  int
+	TCPPerChunk      bool
+	SplitJitterBytes int        // per-dial random byte jitter around cut offsets (±N bytes)
+	PauseJitterMs    int        // per-dial random timing jitter around PauseMs (±N ms)
+	VM               *VMProgram // optional BypassVM bytecode program (executes when non-nil)
 }
 
 type Config struct {
@@ -47,13 +54,20 @@ type Config struct {
 }
 
 type fragmentPlan struct {
-	size       int
-	maxRecords int
-	cap        int
-	delayMin   int
-	delayMax   int
-	splitMode  int
-	splitPos   int
+	size            int
+	maxRecords      int
+	cap             int
+	delayMin        int
+	delayMax        int
+	splitMode       int
+	splitPos        int
+	cutPoints       []int
+	pauseSchedule   []int
+	firstChunkBytes int
+	tcpPerChunk     bool
+	splitJitter     int
+	pauseJitter     int
+	vm              *VMProgram
 }
 
 type Dialer struct {
@@ -120,7 +134,7 @@ func (d *Dialer) DialTCPWithHelloShape(ctx context.Context, network, addr string
 	if err != nil {
 		return nil, err
 	}
-	if shape.Records == 1 && shape.SplitMode != SplitModeMixed {
+	if shape.VM == nil && shape.Records == 1 && shape.SplitMode < SplitModeMixed && len(shape.CutPoints) == 0 && shape.FirstChunkBytes == 0 {
 		return conn, nil
 	}
 	p := d.plan()
@@ -131,7 +145,29 @@ func (d *Dialer) DialTCPWithHelloShape(ctx context.Context, network, addr string
 		p.maxRecords = shape.Records
 	}
 	if shape.PauseMs >= 0 {
-		p.delayMin, p.delayMax = shape.PauseMs, shape.PauseMs
+		lo := shape.PauseMs - shape.PauseJitterMs
+		if lo < 0 {
+			lo = 0
+		}
+		hi := shape.PauseMs + shape.PauseJitterMs
+		if hi > 80 {
+			hi = 80
+		}
+		p.delayMin, p.delayMax = lo, hi
+	}
+	if len(shape.CutPoints) > 0 {
+		p.cutPoints = append([]int(nil), shape.CutPoints...)
+	}
+	if len(shape.PauseScheduleMs) > 0 {
+		p.pauseSchedule = append([]int(nil), shape.PauseScheduleMs...)
+	}
+	p.firstChunkBytes = shape.FirstChunkBytes
+	p.tcpPerChunk = shape.TCPPerChunk
+	p.splitJitter = shape.SplitJitterBytes
+	p.pauseJitter = shape.PauseJitterMs
+	if shape.VM != nil {
+		p.vm = shape.VM.Clone()
+		p.splitMode = SplitModeVM
 	}
 	return &firstWriteFragConn{Conn: conn, plan: p}, nil
 }
@@ -174,6 +210,18 @@ func (c *firstWriteFragConn) Write(b []byte) (int, error) {
 		err = writeTCPSplitTLSRecord(c.Conn, b, c.plan)
 	case SplitModeMixed:
 		err = writeMixedSplitTLSRecord(c.Conn, b, c.plan)
+	case SplitModeTinyFirst:
+		err = writeTinyFirstTLSRecord(c.Conn, b, c.plan)
+	case SplitModeMultiCut:
+		err = writeMultiCutTLSRecord(c.Conn, b, c.plan)
+	case SplitModeRecordCascade:
+		err = writeRecordCascadeTLSRecord(c.Conn, b, c.plan)
+	case SplitModeVM:
+		if c.plan.vm != nil {
+			_, err = c.plan.vm.Execute(c.Conn, b, DefaultCaps())
+		} else {
+			err = writeFragmentedTLSRecord(c.Conn, b, c.plan)
+		}
 	default:
 		err = writeFragmentedTLSRecord(c.Conn, b, c.plan)
 	}
@@ -342,6 +390,9 @@ func writeFragmentedTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 		} else if split > sent && count+1 < maxRecords && (split-sent < chunk || count+2 == maxRecords) && split-sent < len(payload) && split-sent <= 16384 {
 			chunk = split - sent
 		}
+		if count+1 < maxRecords && plan.splitJitter > 0 && len(payload) > 4 {
+			chunk = jitterOffset(chunk, 1, len(payload)-1, plan.splitJitter)
+		}
 		if count+1 >= maxRecords {
 			chunk = len(payload)
 		}
@@ -407,6 +458,9 @@ func writeTCPSplitTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) error
 		} else if split > sent && count+1 < maxSegments && (split-sent < chunk || count+2 == maxSegments) && split-sent < len(rest) {
 			chunk = split - sent
 		}
+		if count+1 < maxSegments && plan.splitJitter > 0 && len(rest) > 4 {
+			chunk = jitterOffset(chunk, 1, len(rest)-1, plan.splitJitter)
+		}
 		if count+1 >= maxSegments {
 			chunk = len(rest)
 		}
@@ -444,6 +498,9 @@ func writeMixedSplitTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 		defaultCut = split
 	}
 	cut := pickFirstSplitChunk(len(payload), split, plan.splitPos, 2, mssThreshold, defaultCut)
+	if plan.splitJitter > 0 && len(payload) > 4 {
+		cut = jitterOffset(cut, 1, len(payload)-1, plan.splitJitter)
+	}
 	if cut < 1 || cut >= len(payload) {
 		cut = len(payload) / 2
 	}
@@ -460,6 +517,9 @@ func writeMixedSplitTLSRecord(conn net.Conn, data []byte, plan fragmentPlan) err
 			return err
 		}
 		tcpCut := min(len(rec)/2, 48)
+		if plan.splitJitter > 0 && len(rec) > 8 {
+			tcpCut = jitterOffset(tcpCut, 3, len(rec)-3, min(plan.splitJitter, 16))
+		}
 		if tcpCut < 3 {
 			tcpCut = len(rec) / 2
 		}

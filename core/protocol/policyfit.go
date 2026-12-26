@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"go/format"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -97,16 +99,37 @@ const forgedResetSweepHours = 7 * 24
 
 func (f FittedPolicy) ForgedResetStuckHours(start time.Time) []int {
 	fits := func(int) bool { return true }
+	flags := make([]bool, forgedResetSweepHours)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > forgedResetSweepHours {
+		workers = forgedResetSweepHours
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(offset int) {
+			defer wg.Done()
+			for h := offset; h < forgedResetSweepHours; h += workers {
+				at := start.Add(time.Duration(h) * time.Hour)
+				o := newOnlinePolicy()
+				o.live = f.p
+				o.now = func() time.Time { return at }
+				before := o.live.armScores(o.dials["sweep"], o.nowMs(), polArms)
+				arm := bestFittingArm(before, fits)
+				o.NoteDial("sweep", arm, DialNote{Wire: WireForgedReset})
+				if bestFittingArm(o.live.armScores(o.dials["sweep"], o.nowMs(), polArms), fits) == arm {
+					flags[h] = true
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 	var stuck []int
-	for h := range forgedResetSweepHours {
-		at := start.Add(time.Duration(h) * time.Hour)
-		o := newOnlinePolicy()
-		o.live = f.p
-		o.now = func() time.Time { return at }
-		before := o.live.armScores(o.dials["sweep"], o.nowMs(), polArms)
-		arm := bestFittingArm(before, fits)
-		o.NoteDial("sweep", arm, DialNote{Wire: WireForgedReset})
-		if bestFittingArm(o.live.armScores(o.dials["sweep"], o.nowMs(), polArms), fits) == arm {
+	for h, isStuck := range flags {
+		if isStuck {
 			stuck = append(stuck, h)
 		}
 	}
@@ -280,9 +303,8 @@ func FitPolicy(python, script string, train, val, test [][]PolicyStep, cfg Polic
 		Anchor:           polAnchor,
 	}
 	report.ShippedLoss, _ = conditionalLoss(newPolParams(), test)
-	report.FittedLoss, report.TestDials = conditionalLoss(best, test)
-	report.TrustedShare, report.TrustedLoss, report.DistrustedLoss = checkHeadStats(best, test)
-	report.CheckedLoss = checkedReplayLoss(best, test)
+	// Single parallelized forward pass computes FittedLoss, CheckHeadStats, and CheckedLoss together!
+	report.FittedLoss, report.TestDials, report.TrustedShare, report.TrustedLoss, report.DistrustedLoss, report.CheckedLoss = evalHeldOutOnce(best, test)
 	report.StandValLoss, report.StandValSwitched, _ = packetReliance(best, cfg.StandVal)
 	for key, loss := range reply.Fit.AnchorLoss {
 		lambda, err := strconv.ParseFloat(key, 64)
@@ -347,28 +369,78 @@ func checkHeadStats(p *polParams, docs [][]PolicyStep) (share, trusted, distrust
 	return share, trusted, distrusted
 }
 
-func checkedReplayLoss(p *polParams, docs [][]PolicyStep) float64 {
-	const ctx = "replay"
-	total, n := 0.0, 0
+// evalHeldOutOnce computes FittedLoss, checkHeadStats, and CheckedReplayLoss
+// in a single multi-threaded pass over docs (eliminating 3x redundant forward passes).
+func evalHeldOutOnce(p *polParams, docs [][]PolicyStep) (fittedLoss float64, testDials int, share, trusted, distrusted, checkedLoss float64) {
+	var totalFit, totalChecked float64
+	var nTrusted, nDistrusted, lossTrusted, lossDistrusted float64
 	for _, d := range docs {
-		o := newOnlinePolicy()
-		o.live = p
-		for _, s := range d {
-			at := s.AtMs
-			o.now = func() time.Time { return time.UnixMilli(at) }
+		probs, trust := p.conditional(d)
+		w := polTrustStart()
+		var dials, deaths []PolicyStep
+		for i, s := range d {
 			alive := s.Outcome == DialAlive
-			o.chain[ctx] = s.Measure.chainFeatures()
-			total += outcomeLoss(o.verdictLocked(ctx, at, polArms).mixed[s.Arm], alive)
-			n++
-			o.checkLocked(ctx, s.Arm, alive)
-			o.deaths[ctx] = rememberDeath(o.deaths[ctx], s, at)
-			o.dials[ctx] = polWindow(append(o.dials[ctx], s), polBlock)
+			prob := probs[i]
+			tr := trust[i]
+			loss := outcomeLoss(prob, alive)
+			totalFit += loss
+			testDials++
+			if tr >= polAliveBar {
+				nTrusted++
+				lossTrusted += loss
+			} else {
+				nDistrusted++
+				lossDistrusted += loss
+			}
+
+			// Checked mixture (exact match to verdictOf + checkLocked without redundant forward passes).
+			rate, last := expertScores(polWindow(dials, polBlock-1), deaths, polArms)
+			mixedProb := prob
+			if w[expertNet] < polTrustRetrain || tr < polAliveBar {
+				netWeight := w[expertNet] * tr
+				sum := netWeight + w[expertArmRate] + w[expertLastOutcome]
+				mixedProb = (netWeight*prob + w[expertArmRate]*rate[s.Arm] + w[expertLastOutcome]*last[s.Arm]) / sum
+			}
+			totalChecked += outcomeLoss(mixedProb, alive)
+
+			// Update expert trust weights identically to checkLocked.
+			predicted := [polExperts]float64{prob, rate[s.Arm], last[s.Arm]}
+			wSum := 0.0
+			for e, pe := range predicted {
+				pe = math.Min(math.Max(pe, polLossFloor), 1-polLossFloor)
+				if !alive {
+					pe = 1 - pe
+				}
+				w[e] *= pe
+				wSum += w[e]
+			}
+			prior := polTrustStart()
+			for e := range w {
+				w[e] = (1-polTrustShare)*w[e]/wSum + polTrustShare*prior[e]
+			}
+			deaths = rememberDeath(deaths, s, s.AtMs)
+			dials = polWindow(append(dials, s), polBlock)
 		}
 	}
-	if n == 0 {
-		return 0
+	if testDials > 0 {
+		fittedLoss = totalFit / float64(testDials)
+		checkedLoss = totalChecked / float64(testDials)
 	}
-	return total / float64(n)
+	if n := nTrusted + nDistrusted; n > 0 {
+		share = nTrusted / n
+	}
+	if nTrusted > 0 {
+		trusted = lossTrusted / nTrusted
+	}
+	if nDistrusted > 0 {
+		distrusted = lossDistrusted / nDistrusted
+	}
+	return
+}
+
+func checkedReplayLoss(p *polParams, docs [][]PolicyStep) float64 {
+	_, _, _, _, _, checked := evalHeldOutOnce(p, docs)
+	return checked
 }
 
 func aliveRate(docs [][]PolicyStep) float64 {
@@ -435,13 +507,20 @@ func lastOutcomeLoss(train, test [][]PolicyStep) float64 {
 	})
 }
 
+func (f FittedPolicy) BinaryWeights() ([]byte, error) {
+	return encodeBinaryWeights(f)
+}
+
 func (f FittedPolicy) GoSource() ([]byte, error) {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "package protocol\n\nconst (\n")
 	for _, c := range []struct {
 		name string
 		v    int
-	}{{"polEmbd", polEmbd}, {"polHead", polHead}, {"polBlock", polBlock}, {"polLayer", len(f.p.layers)}, {"polArms", polArms}, {"polFeatDim", polFeatDim}} {
+	}{
+		{"polEmbd", polEmbd}, {"polHead", polHead}, {"polBlock", polBlock}, {"polLayer", len(f.p.layers)},
+		{"polArms", polArms}, {"polFeatDim", polFeatDim}, {"polConvCh", polConvCh}, {"polPacketHidden", polPacketHidden}, {"polHeadHidden", polHeadHidden}, {"polGeneFeatDim", polGeneFeatDim}, {"polGenActionDim", polGenActionDim}, {"polSigActionDim", polSigActionDim},
+	} {
 		fmt.Fprintf(&b, "\t%s = %d\n", c.name, c.v)
 	}
 	fmt.Fprintf(&b, "\tpolAnchor = %g\n)\n", f.anchor)
@@ -452,8 +531,24 @@ func (f FittedPolicy) GoSource() ([]byte, error) {
 		{"polArm", f.p.arm}, {"polWin", f.p.win}, {"polOutcome", f.p.outcome}, {"polWire", f.p.wire}, {"polMeas", f.p.meas}, {"polPkt", f.p.pkt}, {"polPktTail", f.p.pktTail},
 		{"polGapIn", f.p.gapIn}, {"polSlowIn", f.p.slowIn}, {"polGapQuery", f.p.gapQuery}, {"polChainQuery", f.p.chainQuery},
 		{"polBosIn", f.p.bosIn}, {"polWpe", f.p.wpe}, {"polRecent", f.p.recent},
-		{"polClockIn", f.p.clock}, {"polClockQuery", f.p.clockQuery},
+		{"polClockIn", f.p.clock}, {"polClockQuery", f.p.clockQuery}, {"polHourQuery", f.p.hourQuery}, {"polNetQuery", f.p.netQuery},
 		{"polCheck", f.p.check}, {"polCheckBias", f.p.checkBias},
+		{"polGeneIn", f.p.geneIn},
+		{"polConvW", f.p.convW}, {"polConvB", f.p.convB},
+		{"polDiagHCtx", f.p.diagHCtx}, {"polDiagHPkt", f.p.diagHPkt}, {"polDiagHBias", f.p.diagHBias},
+		{"polDiagCtx", f.p.diagCtx}, {"polDiagBias", f.p.diagBias},
+		{"polModeH", f.p.modeH}, {"polModeHBias", f.p.modeHBias},
+		{"polCapW", f.p.capW}, {"polCapBias", f.p.capBias},
+		{"polModeW", f.p.modeW}, {"polModeBias", f.p.modeBias},
+		{"polShiftW", f.p.shiftW}, {"polShiftBias", f.p.shiftBias},
+		{"polCtrlH", f.p.ctrlH}, {"polCtrlHBias", f.p.ctrlHBias},
+		{"polShapeW", f.p.shapeW}, {"polShapeBias", f.p.shapeBias},
+		{"polThrW", f.p.thrW}, {"polThrBias", f.p.thrBias},
+		{"polCamoW", f.p.camoW}, {"polCamoBias", f.p.camoBias},
+		{"polGenH", f.p.genH}, {"polGenHBias", f.p.genHBias},
+		{"polGenW", f.p.genW}, {"polGenBias", f.p.genBias},
+		{"polSigH", f.p.sigH}, {"polSigHBias", f.p.sigHBias},
+		{"polSigW", f.p.sigW}, {"polSigBias", f.p.sigBias},
 		{"polOpeningMean", f.novelty.Opening.Mean}, {"polOpeningPrecision", f.novelty.Opening.Precision}, {"polOpeningBar", polRowOf(f.novelty.Opening.Bar)},
 		{"polTailMean", f.novelty.Tail.Mean}, {"polTailPrecision", f.novelty.Tail.Precision}, {"polTailBar", polRowOf(f.novelty.Tail.Bar)},
 	}

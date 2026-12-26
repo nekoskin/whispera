@@ -88,29 +88,53 @@ var cdnCipherSuites = []uint16{
 
 var cdnCurves = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}
 
-func sniCertResolver(cfg *ServerConfig, static *tls.Certificate) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	decoyCertDir, domain := cfg.DecoyCertDir, cfg.Domain
-
-	var acmeGet func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	if domain != "" {
-		acmeGet = newACMEManager(cfg).GetCertificate
-	}
+func sniCertResolver(cfg *ServerConfig, static *tls.Certificate, acmeGet func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	decoyCertDir := cfg.DecoyCertDir
+	ownDomain := normalizeDomain(cfg.Domain)
 
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if hello.ServerName != "" {
-			if acmeGet != nil && hello.ServerName == domain {
-				return acmeGet(hello)
+		if acmeGet != nil && ownDomain != "" && normalizeDomain(hello.ServerName) == ownDomain {
+			if c, err := acmeGet(hello); err == nil && c != nil {
+				return c, nil
 			}
+		}
+		if isDecoyConn(hello.Conn) {
+			return static, nil
+		}
+		if hello.ServerName != "" {
 			if c, ok := loadSNICert(decoyCertDir, hello.ServerName); ok {
 				return c, nil
 			}
 		}
-		if acmeGet != nil {
-			patched := *hello
-			patched.ServerName = domain
-			return acmeGet(&patched)
-		}
 		return static, nil
+	}
+}
+
+func mergeACMENextProtos(acmeNextProtos []string) []string {
+	nextProtos := []string{"h2", "http/1.1"}
+	for _, p := range acmeNextProtos {
+		if p != "h2" && p != "http/1.1" {
+			nextProtos = append(nextProtos, p)
+		}
+	}
+	return nextProtos
+}
+
+func acmeCertResolver(cfg *ServerConfig, origGet func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	domain := normalizeDomain(cfg.Domain)
+	decoyCertDir := cfg.DecoyCertDir
+	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if normalizeDomain(hello.ServerName) == domain {
+			return origGet(hello)
+		}
+		if !isDecoyConn(hello.Conn) && hello.ServerName != "" {
+			if c, ok := loadSNICert(decoyCertDir, hello.ServerName); ok {
+				return c, nil
+			}
+		}
+		patched := *hello
+		patched.ServerName = domain
+		return origGet(&patched)
 	}
 }
 
@@ -119,9 +143,16 @@ func staticCertTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("whispera: load cert: %w", err)
 	}
+	nextProtos := []string{"h2", "http/1.1"}
+	var acmeGet func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if normalizeDomain(cfg.Domain) != "" {
+		acmeTLS := newACMEManager(cfg).TLSConfig()
+		acmeGet = acmeTLS.GetCertificate
+		nextProtos = mergeACMENextProtos(acmeTLS.NextProtos)
+	}
 	return &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{"h2", "http/1.1"},
+		NextProtos:             nextProtos,
 		MinVersion:             tls.VersionTLS12,
 		CipherSuites:           cdnCipherSuites,
 		CurvePreferences:       cdnCurves,
@@ -129,28 +160,18 @@ func staticCertTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			return nil, nil
 		},
-		GetCertificate: sniCertResolver(cfg, &cert),
+		GetCertificate: sniCertResolver(cfg, &cert, acmeGet),
 	}, nil
 }
 
 func acmeTLSConfig(cfg *ServerConfig) *tls.Config {
 	tlsCfg := newACMEManager(cfg).TLSConfig()
-	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+	tlsCfg.NextProtos = mergeACMENextProtos(tlsCfg.NextProtos)
 	tlsCfg.MinVersion = tls.VersionTLS12
 	tlsCfg.CipherSuites = cdnCipherSuites
 	tlsCfg.CurvePreferences = cdnCurves
 	tlsCfg.SessionTicketsDisabled = SpliceEnabled()
-
-	domain := cfg.Domain
-	origGet := tlsCfg.GetCertificate
-	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if hello.ServerName == domain {
-			return origGet(hello)
-		}
-		patched := *hello
-		patched.ServerName = domain
-		return origGet(&patched)
-	}
+	tlsCfg.GetCertificate = acmeCertResolver(cfg, tlsCfg.GetCertificate)
 	return tlsCfg
 }
 
@@ -202,7 +223,7 @@ func listenUDPRetry(ctx context.Context, addr string) (net.PacketConn, error) {
 }
 
 func startQUICServers(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux, tlsCfg *tls.Config, camoKeys func() [][]byte, camoAddr func(sni string) string) (*http3.Server, []*http3.Server) {
-	if cfg.QUICListenAddr == "" || cfg.TLSCert == "" {
+	if cfg.QUICListenAddr == "" || tlsCfg == nil {
 		return nil, nil
 	}
 	host, port, _ := net.SplitHostPort(cfg.QUICListenAddr)
@@ -249,13 +270,19 @@ func startQUICServers(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux
 	return h3srv, extra
 }
 
-func serveBackendH2C(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux) error {
-	backendLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.BackendH2CAddr)
+func servePlain(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux) error {
+	plainLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.PlainListenAddr)
 	if err != nil {
-		return fmt.Errorf("whispera: backend h2c listen: %w", err)
+		return fmt.Errorf("whispera: plain listen: %w", err)
+	}
+
+	var ln net.Listener = plainLn
+	if perflowEnabled() {
+		ln = newPerflowMux(plainLn, cfg)
 	}
 
 	var protocols http.Protocols
+	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{
 		Handler:   mux,
@@ -268,8 +295,8 @@ func serveBackendH2C(ctx context.Context, cfg *ServerConfig, mux *http.ServeMux)
 		<-ctx.Done()
 		srv.Close()
 	}()
-	if err := srv.Serve(backendLn); ctx.Err() == nil {
-		return fmt.Errorf("whispera: backend h2c serve: %w", err)
+	if err := srv.Serve(ln); ctx.Err() == nil {
+		return fmt.Errorf("whispera: plain serve: %w", err)
 	}
 	return nil
 }
@@ -350,8 +377,16 @@ func ListenAndServe(ctx context.Context, cfg *ServerConfig) error {
 	})
 	go sweepSeenTokens(ctx, cfg)
 
-	if cfg.BackendH2CAddr != "" {
-		return serveBackendH2C(ctx, cfg, mux)
+	if cfg.DecoyOrigin != "" {
+		cfg.proxy = newDecoyProxy(cfg.DecoyOrigin)
+	}
+	if cfg.DecoyDir != "" {
+		cfg.decoyFS = newDecoyFileServer(cfg.DecoyDir)
+	}
+	cfg.httpPoll = newHTTPPollHub(ctx, cfg)
+
+	if cfg.PlainListenAddr != "" {
+		return servePlain(ctx, cfg, mux)
 	}
 
 	listenAddr := cfg.ListenAddr
@@ -365,16 +400,12 @@ func ListenAndServe(ctx context.Context, cfg *ServerConfig) error {
 	}
 	srv := newWhisperaHTTPServer(listenAddr, mux, tlsCfg)
 
-	if cfg.DecoyOrigin != "" {
-		cfg.proxy = newDecoyProxy(cfg.DecoyOrigin)
-	}
-
 	camoKeys := camoKeysFunc(cfg)
 	if len(camoKeys()) == 0 {
 		traceLog.Errorw("camouflage gate has no keys",
 			"hint", "no registered users with a 32-byte PSK; every TLS connection is relayed to the decoy — register a user and check /etc/whispera/users.json is readable by the service user")
 	}
-	camoAddr := camoDecoyAddr(cfg.DecoyOrigin)
+	camoAddr := camoDecoyAddrForConfig(cfg)
 
 	h3srv, extraH3srvs := startQUICServers(ctx, cfg, mux, tlsCfg, camoKeys, camoAddr)
 	go func() {
@@ -563,8 +594,17 @@ func (m *perflowMux) handlePerflow(c net.Conn, magic byte) {
 }
 
 func handleRequest(w http.ResponseWriter, r *http.Request, cfg *ServerConfig) {
-	if r.Method == http.MethodPost && registerRTDatagrams(w, r, cfg) {
-		return
+	if r.Method == http.MethodPost {
+		if registerRTDatagrams(w, r, cfg) {
+			return
+		}
+		if handleHTTPPoll(w, r, cfg) {
+			return
+		}
+	} else if r.Method == http.MethodGet {
+		if handleHTTPPoll(w, r, cfg) {
+			return
+		}
 	}
 	serveDecoy(w, r, cfg)
 }

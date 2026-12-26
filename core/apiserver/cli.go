@@ -90,14 +90,16 @@ func CLIUpsertUser(username string) (privateKeyB64, publicKeyB64 string, err err
 }
 
 type WhisperaKeyOptions struct {
-	Addr        string
-	SNI         string
-	QUICAddr    string
-	CertPin     string
-	IDPub       string
-	SelPub      string
-	Fingerprint string
-	DropECH     bool
+	Addr         string
+	SNI          string
+	FrontHost    string
+	HTTPPollPath string
+	QUICAddr     string
+	CertPin      string
+	IDPub        string
+	SelPub       string
+	Fingerprint  string
+	DropECH      bool
 }
 
 type AltTransportKeyOptions struct {
@@ -142,8 +144,10 @@ func CLIBuildConnectionKey(username, serverAddr, serverPubKeyB64, transport stri
 		EnableASNBypass:  true,
 		DropECH:          whispera.DropECH,
 		TLSFingerprint:   fingerprintOrDefault(whispera.Fingerprint),
+		DomainFrontHost:  whispera.FrontHost,
 		WhisperaAddr:     whispera.Addr,
 		WhisperaSNI:      whispera.SNI,
+		HTTPPollPath:     whispera.HTTPPollPath,
 		WhisperaQUICAddr: whispera.QUICAddr,
 		WhisperaCertPin:  whispera.CertPin,
 		WhisperaIDPub:    whispera.IDPub,

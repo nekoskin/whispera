@@ -98,7 +98,7 @@ func (p *tunnelPool) live() *tunnel.Manager {
 	return nil
 }
 
-func (p *tunnelPool) revive(ctx context.Context) *tunnel.Manager {
+func (p *tunnelPool) revive(ctx context.Context, failed *tunnel.Manager) *tunnel.Manager {
 	done, mine := p.beginRevive()
 	if !mine {
 		if done == nil {
@@ -106,7 +106,10 @@ func (p *tunnelPool) revive(ctx context.Context) *tunnel.Manager {
 		}
 		select {
 		case <-done:
-			return p.live()
+			if mgr := p.live(); mgr != nil && mgr != failed {
+				return mgr
+			}
+			return nil
 		case <-ctx.Done():
 			return nil
 		}
@@ -121,7 +124,7 @@ func (p *tunnelPool) revive(ctx context.Context) *tunnel.Manager {
 		if !enabled {
 			continue
 		}
-		if mgr != nil && mgr.IsConnected() {
+		if mgr != nil && mgr != failed && mgr.IsConnected() {
 			revived = mgr
 			break
 		}
@@ -171,7 +174,7 @@ func (p *tunnelPool) IsConnected() bool {
 func (p *tunnelPool) OpenStream(ctx context.Context, proto byte, addr string, port uint16) (net.Conn, error) {
 	mgr := p.live()
 	if mgr == nil {
-		if mgr = p.revive(ctx); mgr == nil {
+		if mgr = p.revive(ctx, nil); mgr == nil {
 			return nil, errNoLiveTunnel
 		}
 		return mgr.OpenStream(ctx, proto, addr, port)
@@ -180,7 +183,7 @@ func (p *tunnelPool) OpenStream(ctx context.Context, proto byte, addr string, po
 	if err == nil || ctx.Err() != nil || networkDown(err) {
 		return conn, err
 	}
-	revived := p.revive(ctx)
+	revived := p.revive(ctx, mgr)
 	if revived == nil || revived == mgr {
 		return nil, err
 	}
@@ -190,7 +193,7 @@ func (p *tunnelPool) OpenStream(ctx context.Context, proto byte, addr string, po
 func (p *tunnelPool) DialStream(ctx context.Context, network, addr string) (net.Conn, error) {
 	mgr := p.live()
 	if mgr == nil {
-		if mgr = p.revive(ctx); mgr == nil {
+		if mgr = p.revive(ctx, nil); mgr == nil {
 			return nil, errNoLiveTunnel
 		}
 		return mgr.DialStream(ctx, network, addr)
@@ -199,7 +202,7 @@ func (p *tunnelPool) DialStream(ctx context.Context, network, addr string) (net.
 	if err == nil || ctx.Err() != nil || networkDown(err) {
 		return conn, err
 	}
-	revived := p.revive(ctx)
+	revived := p.revive(ctx, mgr)
 	if revived == nil || revived == mgr {
 		return nil, err
 	}
@@ -222,6 +225,9 @@ func setEntryFailed(e *TransportEntry, err error) {
 }
 
 func restartTransportEntry(ctx context.Context, e *TransportEntry, tunnelCfg *tunnel.Config) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if !atomic.CompareAndSwapInt32(&e.restarting, 0, 1) {
 		return false
 	}
@@ -230,6 +236,7 @@ func restartTransportEntry(ctx context.Context, e *TransportEntry, tunnelCfg *tu
 	e.mu.Lock()
 	if e.cancel != nil {
 		e.cancel()
+		e.cancel = nil
 	}
 	oldMgr := e.mgr
 	transport := e.Transport
@@ -237,15 +244,18 @@ func restartTransportEntry(ctx context.Context, e *TransportEntry, tunnelCfg *tu
 	e.Error = ""
 	e.mu.Unlock()
 
-	stdlog.Printf("tunnel %s reconnecting over %s...", e.ID, transport)
+	stdlog.Printf("[Info] transport/whispera: tunnel %s reconnecting over %s...", e.ID, transport)
 
 	if oldMgr != nil {
 		oldMgr.Stop()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 
 	newMgr, err := tunnel.New(tunnelCfg)
 	if err != nil {
-		stdlog.Printf("tunnel %s rebuild failed: %v", e.ID, err)
+		stdlog.Printf("[Error] transport/whispera: tunnel %s rebuild failed: %v", e.ID, err)
 		setEntryFailed(e, err)
 		return true
 	}
@@ -257,10 +267,15 @@ func restartTransportEntry(ctx context.Context, e *TransportEntry, tunnelCfg *tu
 
 	newCtx, newCancel := context.WithCancel(ctx)
 	if err := newMgr.Init(newCtx, nil); err != nil {
-		stdlog.Printf("tunnel %s init failed: %v", e.ID, err)
+		stdlog.Printf("[Error] transport/whispera: tunnel %s init failed: %v", e.ID, err)
 		newCancel()
 		setEntryFailed(e, err)
 		return true
+	}
+	if ctx.Err() != nil {
+		newCancel()
+		newMgr.Stop()
+		return false
 	}
 	e.mu.Lock()
 	e.mgr = newMgr
@@ -271,21 +286,22 @@ func restartTransportEntry(ctx context.Context, e *TransportEntry, tunnelCfg *tu
 	err = newMgr.Connect(connectCtx)
 	cancelConnect()
 
-	if err != nil {
-		if protocol.FirewallRefused(err) {
-			stdlog.Printf("tunnel %s connect failed: %v; the local firewall refused the connection to the server, most likely another VPN's kill switch that blocks traffic outside its own tunnel: turn that VPN off", e.ID, err)
-		} else {
-			stdlog.Printf("tunnel %s connect failed: %v", e.ID, err)
+	if err != nil || ctx.Err() != nil {
+		if err != nil {
+			if protocol.FirewallRefused(err) {
+				stdlog.Printf("[Error] transport/whispera: tunnel %s connect failed: %v (local firewall/VPN kill switch refused connection)", e.ID, err)
+			} else {
+				stdlog.Printf("[Error] transport/whispera: tunnel %s connect failed: %v", e.ID, err)
+			}
+			setEntryFailed(e, err)
 		}
 		newCancel()
 		newMgr.Stop()
-		setEntryFailed(e, err)
 	} else {
 		e.mu.Lock()
 		e.Status = connStatusConnected
 		e.ConnectedAt = time.Now()
 		e.mu.Unlock()
-		stdlog.Printf("tunnel %s connected (encapsulated: %v)", e.ID, tunnelCfg.CustomDialFn != nil)
 	}
 	return true
 }

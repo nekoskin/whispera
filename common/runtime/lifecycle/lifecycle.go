@@ -22,6 +22,7 @@ type Manager struct {
 	cancel          context.CancelFunc
 	shutdownTimeout time.Duration
 	running         bool
+	stopped         bool
 
 	onStart    []func() error
 	onStop     []func() error
@@ -60,6 +61,9 @@ func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.stopped {
+		return fmt.Errorf("lifecycle manager already stopped")
+	}
 	if m.running {
 		return fmt.Errorf("lifecycle manager already running")
 	}
@@ -97,7 +101,9 @@ func (m *Manager) Stop() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.stopped = true
 	if !m.running {
+		m.cancel()
 		return nil
 	}
 

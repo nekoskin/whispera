@@ -539,103 +539,6 @@ setup_ssh_hardening() {
     log_warn "Make sure you have SSH key access!"
 }
 
-setup_nginx_proxy() {
-    local SERVER_IP
-    SERVER_IP=$(get_public_ip)
-
-    if ! command -v nginx &>/dev/null; then
-        log_info "Installing nginx..."
-        if command -v apt-get &>/dev/null; then
-            apt-get install -y nginx >/dev/null 2>&1
-        elif command -v dnf &>/dev/null; then
-            dnf install -y nginx >/dev/null 2>&1
-        elif command -v yum &>/dev/null; then
-            yum install -y nginx >/dev/null 2>&1
-        elif command -v pacman &>/dev/null; then
-            pacman -Sy --noconfirm nginx >/dev/null 2>&1
-        elif command -v zypper &>/dev/null; then
-            zypper install -y nginx >/dev/null 2>&1
-        elif command -v apk &>/dev/null; then
-            apk add nginx >/dev/null 2>&1
-        else
-            log_warn "Cannot install nginx — package manager not found"
-            return
-        fi
-    fi
-    if ! command -v nginx &>/dev/null; then
-        log_warn "nginx install failed (no outbound? unsupported distro) — whispera decoy backend unavailable until nginx is installed"
-        return
-    fi
-
-    mkdir -p /etc/nginx/conf.d
-    cat > /etc/nginx/conf.d/whispera-ratelimit.conf <<'RLCONF'
-limit_req_zone $binary_remote_addr zone=whispera_api:10m  rate=60r/s;
-limit_req_status 429;
-RLCONF
-
-    setup_decoy_refresh
-    if [[ ! -f /var/www/whispera-decoy/index.html ]]; then
-        /usr/local/bin/whispera-refresh-decoy.sh >/dev/null 2>&1 || true
-    fi
-
-    cat > /etc/nginx/conf.d/whispera-ui.conf <<NGINX
-server {
-    listen 127.0.0.1:80;
-    server_name whispera-ui ${SERVER_IP};
-    root /var/www/whispera-decoy;
-
-    location /sub/ {
-        proxy_pass         http://127.0.0.1:8080;
-        proxy_set_header   Host \$host;
-        proxy_set_header   X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto https;
-        proxy_http_version 1.1;
-    }
-
-    location /api/ {
-        limit_req  zone=whispera_api burst=200 nodelay;
-        proxy_pass         http://127.0.0.1:8080;
-        proxy_set_header   Host \$host;
-        proxy_set_header   X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto https;
-        proxy_http_version 1.1;
-    }
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-NGINX
-
-    if [[ -f /etc/nginx/nginx.conf ]] && ! grep -qE 'include[[:space:]]+.*conf\.d/\*\.conf' /etc/nginx/nginx.conf; then
-        sed -i '0,/^[[:space:]]*http[[:space:]]*{/s//&\n    include \/etc\/nginx\/conf.d\/*.conf;/' /etc/nginx/nginx.conf
-        log_info "Added conf.d include to nginx.conf (Arch/minimal layouts)"
-    fi
-
-    rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-    rm -f /etc/nginx/sites-available/whispera-ui /etc/nginx/sites-enabled/whispera-ui 2>/dev/null || true
-
-    if command -v ufw &>/dev/null; then
-        ufw allow 80/tcp >/dev/null 2>&1 || true
-        ufw allow 443/tcp >/dev/null 2>&1 || true
-    elif command -v firewall-cmd &>/dev/null; then
-        firewall-cmd --permanent --add-port=80/tcp >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port=443/tcp >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
-
-    if nginx -t 2>/dev/null; then
-        systemctl enable nginx >/dev/null 2>&1
-        if systemctl restart nginx 2>/dev/null; then
-            log_success "Nginx decoy/reverse-proxy backend configured on 127.0.0.1:80"
-        else
-            log_warn "Nginx failed to restart — port 80 may be in use. Check: journalctl -u nginx"
-        fi
-    else
-        log_warn "Nginx config test failed — check /etc/nginx/conf.d/whispera-ui.conf"
-    fi
-}
-
 setup_backups() {
     log_info "Setting up daily database backups..."
     
@@ -788,121 +691,56 @@ show_extras_menu() {
 }
 
 
-migrate_whispera_to_backend() {
+configure_domain_selfsteal() {
     [[ -z "${WHISPERA_DOMAIN:-}" ]] && return 0
     [[ -f "$CONF_PATH/config.yaml" ]] || return 0
-    grep -q 'backend_h2c_addr:' "$CONF_PATH/config.yaml" && return 0
-    command -v python3 >/dev/null 2>&1 || { log_warn "python3 missing — migrate whispera block manually for domain mode"; return 0; }
+    command -v python3 >/dev/null 2>&1 || { log_warn "python3 missing — set whispera.domain and whispera.decoy_dir manually"; return 0; }
 
     cp -a "$CONF_PATH/config.yaml" "$CONF_PATH/config.yaml.premigrate.$(date +%s)"
-    log_info "Domain mode: migrating whispera → h2c backend (127.0.0.1:8444), SNI/addr $WHISPERA_DOMAIN"
+    log_info "Domain mode: configuring native self-steal for $WHISPERA_DOMAIN (direct :443 + decoy_dir /var/www/whispera-decoy)"
     if python3 - "$CONF_PATH/config.yaml" "$WHISPERA_DOMAIN" <<'PY'
 import sys, re
 p, domain = sys.argv[1], sys.argv[2]
 lines = open(p, encoding='utf-8').read().split('\n')
-has_backend = any('backend_h2c_addr:' in l for l in lines)
-out, section, server_line, pub_done, listen_seen = [], None, None, False, False
+out, section, server_line, pub_done, decoy_dir_done, domain_done = [], None, None, False, False, False
 for ln in lines:
     m = re.match(r'^(\S[^:]*):\s*$', ln)
     if m:
+        if section == 'whispera':
+            if not domain_done:
+                out.append('  domain: "%s"' % domain); domain_done = True
+            if not decoy_dir_done:
+                out.append('  decoy_dir: "/var/www/whispera-decoy"'); decoy_dir_done = True
         section = m.group(1)
         out.append(ln)
         if section == 'server':
             server_line = len(out) - 1
         continue
-    if section == 'whispera' and re.match(r'^\s+domain:', ln):
-        out.append('  domain: "%s"' % domain); continue
-    if section == 'whispera' and re.match(r'^\s+decoy_origin:', ln):
-        out.append('  decoy_origin: "http://127.0.0.1:8081"'); continue
-    if section == 'whispera' and re.match(r'^\s+listen_addr:', ln):
-        out.append(ln); listen_seen = True
-        if not has_backend:
-            out.append('  backend_h2c_addr: "127.0.0.1:8444"')
+    if section == 'whispera' and re.match(r'^\s+(?:backend_h2c_addr|plain_listen_addr):', ln):
         continue
+    if section == 'whispera' and re.match(r'^\s+domain:', ln):
+        out.append('  domain: "%s"' % domain); domain_done = True; continue
+    if section == 'whispera' and re.match(r'^\s+decoy_dir:', ln):
+        out.append('  decoy_dir: "/var/www/whispera-decoy"'); decoy_dir_done = True; continue
+    if section == 'whispera' and re.match(r'^\s+decoy_origin:\s*"http://127\.0\.0\.1:8081"', ln):
+        out.append('  decoy_origin: ""'); continue
     if section == 'server' and re.match(r'^\s+public_url:', ln):
         out.append('  public_url: "https://%s"' % domain); pub_done = True; continue
     out.append(ln)
+if section == 'whispera':
+    if not domain_done:
+        out.append('  domain: "%s"' % domain)
+    if not decoy_dir_done:
+        out.append('  decoy_dir: "/var/www/whispera-decoy"')
 if not pub_done and server_line is not None:
     out.insert(server_line + 1, '  public_url: "https://%s"' % domain)
-if listen_seen:
-    open(p, 'w', encoding='utf-8').write('\n'.join(out))
-sys.exit(0 if listen_seen else 3)
+open(p, 'w', encoding='utf-8').write('\n'.join(out))
 PY
     then
         load_integrity_key
-        "$BIN_PATH/whispera" update-checksum "$CONF_PATH/config.yaml" >/dev/null 2>&1 && log_info "checksum updated (post-migrate)" || log_warn "post-migrate checksum failed"
-        log_success "config.yaml migrated to h2c backend mode"
-    else
-        log_warn "Auto-migration didn't find whispera listen_addr — edit config manually (listen_addr: \"\" + backend_h2c_addr: \"127.0.0.1:8444\")"
-    fi
-}
-
-setup_caddy_front() {
-    [[ -z "${WHISPERA_DOMAIN:-}" ]] && return 0
-    log_info "Domain mode: configuring Caddy TLS front for $WHISPERA_DOMAIN"
-
-    local SERVER_IP RESOLVED
-    SERVER_IP=$(get_public_ip)
-    RESOLVED=$(getent hosts "$WHISPERA_DOMAIN" 2>/dev/null | awk '{print $1}' | head -n1)
-    if [[ -n "$RESOLVED" && -n "$SERVER_IP" && "$RESOLVED" != "$SERVER_IP" ]]; then
-        log_warn "DNS: $WHISPERA_DOMAIN resolves to $RESOLVED but this server is $SERVER_IP — Caddy cert issuance will fail until the A-record points here"
-    elif [[ -z "$RESOLVED" ]]; then
-        log_warn "DNS: $WHISPERA_DOMAIN does not resolve yet — set the A-record to $SERVER_IP first"
-    fi
-
-    if ! command -v caddy &>/dev/null; then
-        log_info "Installing Caddy..."
-        if command -v apt-get &>/dev/null; then
-            apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null 2>&1
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null 2>&1
-            apt-get update >/dev/null 2>&1 && apt-get install -y caddy >/dev/null 2>&1
-        elif command -v dnf &>/dev/null; then
-            dnf install -y 'dnf-command(copr)' >/dev/null 2>&1
-            dnf copr enable -y @caddy/caddy >/dev/null 2>&1
-            dnf install -y caddy >/dev/null 2>&1
-        else
-            log_warn "Auto-install of Caddy unsupported on this distro — install caddy manually, then re-run"
-            return 1
-        fi
-    fi
-    if ! command -v caddy &>/dev/null; then
-        log_warn "Caddy install failed — domain mode NOT active; whispera h2c backend on 127.0.0.1:8444 has no public TLS front"
-        return 1
-    fi
-
-    mkdir -p /var/www/whispera-decoy
-    setup_decoy_refresh
-    /usr/local/bin/whispera-refresh-decoy.sh >/dev/null 2>&1 || true
-
-    mkdir -p /etc/caddy
-    cat > /etc/caddy/Caddyfile <<CADDY
-{
-    auto_https disable_redirects
-}
-
-$WHISPERA_DOMAIN {
-    reverse_proxy 127.0.0.1:8444 {
-        transport http {
-            versions h2c
-        }
-    }
-}
-
-http://127.0.0.1:8081 {
-    root * /var/www/whispera-decoy
-    file_server
-}
-CADDY
-
-    command -v ufw >/dev/null 2>&1 && ufw allow 443/tcp >/dev/null 2>&1 || true
-    systemctl enable caddy >/dev/null 2>&1
-    if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
-        systemctl restart caddy
-        log_success "Caddy front configured for $WHISPERA_DOMAIN (auto-TLS via Let's Encrypt, TLS-ALPN-01 on 443)"
-        log_info "Issue client keys with SNI/addr = $WHISPERA_DOMAIN, e.g.: whispera create-key -sni $WHISPERA_DOMAIN"
-    else
-        log_warn "Caddyfile validation failed — check /etc/caddy/Caddyfile"
+        "$BIN_PATH/whispera" update-checksum "$CONF_PATH/config.yaml" >/dev/null 2>&1 && log_info "checksum updated" || log_warn "checksum update failed"
+        mkdir -p /var/www/whispera-decoy
+        log_success "config.yaml configured for native self-steal ($WHISPERA_DOMAIN)"
     fi
 }
 
@@ -1142,7 +980,6 @@ do_update() {
         "$BIN_PATH/whispera" update-checksum "$CONF_PATH/config.yaml" && log_info "Config checksum updated" || log_warn "Config checksum update failed (non-fatal)"
     fi
 
-    [[ -n "${WHISPERA_DOMAIN:-}" ]] || setup_nginx_proxy
     log_info "Starting service..."
     systemctl daemon-reload
     if ! systemctl start whispera; then
@@ -1159,17 +996,11 @@ do_update() {
     fi
 
     if [[ -n "${WHISPERA_DOMAIN:-}" ]]; then
-        migrate_whispera_to_backend
-        if grep -q 'backend_h2c_addr:' "$CONF_PATH/config.yaml" 2>/dev/null; then
-            restart_whispera && sleep 2
-            if ! systemctl is-active --quiet whispera; then
-                log_err "whispera failed to start in h2c backend mode — check config"
-                journalctl -u whispera -n 20 --no-pager 2>/dev/null || true
-            fi
-            setup_caddy_front
-            if systemctl is-active --quiet caddy 2>/dev/null; then
-                systemctl disable --now nginx >/dev/null 2>&1 && log_info "nginx stopped (decoy now served by Caddy on :8081)" || true
-            fi
+        configure_domain_selfsteal
+        restart_whispera && sleep 2
+        if ! systemctl is-active --quiet whispera; then
+            log_err "whispera failed to start in domain self-steal mode — check config"
+            journalctl -u whispera -n 20 --no-pager 2>/dev/null || true
         fi
     fi
 
@@ -1181,7 +1012,6 @@ do_update() {
     echo ""
     log_success "Whispera updated successfully!"
     echo -e "  Config:         ${GREEN}$CONF_PATH/config.yaml${PLAIN}"
-    echo -e "  ${GREEN}${SERVER_IP} whispera-ui${PLAIN}  → в файл /etc/hosts (Linux/Mac) или C:\\Windows\\System32\\drivers\\etc\\hosts (Windows)"
     
     show_extras_menu
 }

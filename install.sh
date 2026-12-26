@@ -1107,13 +1107,12 @@ generate_config() {
 
     local WHISPERA_PUBLIC_URL=""
     local WHISPERA_DOMAIN_CFG=""
-    local WHISPERA_BACKEND_LINE=""
+    local DECOY_DIR="/var/www/whispera-decoy"
     if [[ -n "${WHISPERA_DOMAIN:-}" ]]; then
         WHISPERA_PUBLIC_URL="https://$WHISPERA_DOMAIN"
         WHISPERA_DOMAIN_CFG="$WHISPERA_DOMAIN"
-        WHISPERA_BACKEND_LINE='  backend_h2c_addr: "127.0.0.1:8444"'
-        DECOY_ORIGIN="http://127.0.0.1:8081"
-        log_info "Domain mode ($WHISPERA_DOMAIN): whispera serves h2c on 127.0.0.1:8444 behind Caddy; keys use SNI/addr $WHISPERA_DOMAIN:443; decoy served locally by Caddy"
+        DECOY_ORIGIN=""
+        log_info "Domain mode ($WHISPERA_DOMAIN): whispera listens directly on :443 with built-in ACME TLS and serves static decoy from $DECOY_DIR (no nginx/Caddy required)"
     fi
 
     cat > "$CONF_PATH/config.yaml" <<EOF
@@ -1136,12 +1135,12 @@ transport:
 whispera:
   enabled: true
   listen_addr: ":443"
-$WHISPERA_BACKEND_LINE
   tls_cert: ""
   tls_key: ""
   domain: "$WHISPERA_DOMAIN_CFG"
   acme_dir: "/var/lib/whispera/acme"
   decoy_origin: "$DECOY_ORIGIN"
+  decoy_dir: "$DECOY_DIR"
 
 network:
   tun_name: "Whispera"
@@ -1186,163 +1185,30 @@ EOF
     log_success "Config saved to $CONF_PATH/config.yaml"
 }
 
-setup_nginx_proxy() {
-    local SERVER_IP
-    SERVER_IP=$(get_public_ip)
-
-    if ! command -v nginx &>/dev/null; then
-        log_info "Installing nginx..."
-        if command -v apt-get &>/dev/null; then
-            apt-get install -y nginx >/dev/null 2>&1
-        elif command -v dnf &>/dev/null; then
-            dnf install -y nginx >/dev/null 2>&1
-        elif command -v yum &>/dev/null; then
-            yum install -y nginx >/dev/null 2>&1
-        elif command -v pacman &>/dev/null; then
-            pacman -Sy --noconfirm nginx >/dev/null 2>&1
-        elif command -v zypper &>/dev/null; then
-            zypper install -y nginx >/dev/null 2>&1
-        elif command -v apk &>/dev/null; then
-            apk add nginx >/dev/null 2>&1
-        else
-            log_warn "Cannot install nginx — package manager not found"
-            return
-        fi
-    fi
-    if ! command -v nginx &>/dev/null; then
-        log_warn "nginx install failed (no outbound? unsupported distro) — whispera decoy backend unavailable until nginx is installed"
-        return
-    fi
-
-    mkdir -p /etc/nginx/conf.d
-    cat > /etc/nginx/conf.d/whispera-ratelimit.conf <<'RLCONF'
-limit_req_zone $binary_remote_addr zone=whispera_api:10m  rate=60r/s;
-limit_req_status 429;
-RLCONF
-
-    setup_decoy_refresh
-    /usr/local/bin/whispera-refresh-decoy.sh >/dev/null 2>&1 || true
-    if [[ -f /var/www/whispera-decoy/index.html ]]; then
-        log_info "Decoy backend populated"
-    else
-        log_warn "Decoy backend clone failed on first run — will retry on next timer tick"
-    fi
-
-    cat > /etc/nginx/conf.d/whispera-ui.conf <<NGINX
-server {
-    listen 127.0.0.1:80;
-    server_name whispera-ui ${SERVER_IP};
-    root /var/www/whispera-decoy;
-
-    location /sub/ {
-        proxy_pass         http://127.0.0.1:8080;
-        proxy_set_header   Host \$host;
-        proxy_set_header   X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto https;
-        proxy_http_version 1.1;
-    }
-
-    location /api/ {
-        limit_req  zone=whispera_api burst=200 nodelay;
-        proxy_pass         http://127.0.0.1:8080;
-        proxy_set_header   Host \$host;
-        proxy_set_header   X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto https;
-        proxy_http_version 1.1;
-    }
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-NGINX
-
-    if [[ -f /etc/nginx/nginx.conf ]] && ! grep -qE 'include[[:space:]]+.*conf\.d/\*\.conf' /etc/nginx/nginx.conf; then
-        sed -i '0,/^[[:space:]]*http[[:space:]]*{/s//&\n    include \/etc\/nginx\/conf.d\/*.conf;/' /etc/nginx/nginx.conf
-        log_info "Added conf.d include to nginx.conf (Arch/minimal layouts)"
-    fi
-
-    rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-    rm -f /etc/nginx/sites-available/whispera-ui /etc/nginx/sites-enabled/whispera-ui 2>/dev/null || true
-
-    fw_allow_port 80 tcp
-    fw_allow_port 443 tcp
-
-    if nginx -t 2>/dev/null; then
-        systemctl enable nginx >/dev/null 2>&1
-        systemctl restart nginx
-        log_success "Nginx reverse proxy configured"
-    else
-        log_warn "Nginx config test failed — check /etc/nginx/conf.d/whispera-ui.conf"
-    fi
-}
-
-setup_caddy_front() {
-    [[ -z "${WHISPERA_DOMAIN:-}" ]] && return 0
-    log_info "Domain mode: configuring Caddy TLS front for $WHISPERA_DOMAIN"
-
-    local SERVER_IP RESOLVED
-    SERVER_IP=$(get_public_ip)
-    RESOLVED=$(getent hosts "$WHISPERA_DOMAIN" 2>/dev/null | awk '{print $1}' | head -n1)
-    if [[ -n "$RESOLVED" && -n "$SERVER_IP" && "$RESOLVED" != "$SERVER_IP" ]]; then
-        log_warn "DNS: $WHISPERA_DOMAIN resolves to $RESOLVED but this server is $SERVER_IP — Caddy cert issuance will fail until the A-record points here"
-    elif [[ -z "$RESOLVED" ]]; then
-        log_warn "DNS: $WHISPERA_DOMAIN does not resolve yet — set the A-record to $SERVER_IP or Caddy cannot obtain a certificate"
-    fi
-
-    if ! command -v caddy &>/dev/null; then
-        log_info "Installing Caddy..."
-        if command -v apt-get &>/dev/null; then
-            apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null 2>&1
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null 2>&1
-            apt-get update >/dev/null 2>&1 && apt-get install -y caddy >/dev/null 2>&1
-        elif command -v dnf &>/dev/null; then
-            dnf install -y 'dnf-command(copr)' >/dev/null 2>&1
-            dnf copr enable -y @caddy/caddy >/dev/null 2>&1
-            dnf install -y caddy >/dev/null 2>&1
-        else
-            log_warn "Auto-install of Caddy unsupported on this distro — install caddy manually, then re-run"
-            return 1
-        fi
-    fi
-    if ! command -v caddy &>/dev/null; then
-        log_warn "Caddy install failed — domain mode NOT active; whispera h2c backend on 127.0.0.1:8444 has no public TLS front"
-        return 1
-    fi
-
+setup_decoy_site() {
     mkdir -p /var/www/whispera-decoy
     setup_decoy_refresh
     /usr/local/bin/whispera-refresh-decoy.sh >/dev/null 2>&1 || true
-
-    mkdir -p /etc/caddy
-    cat > /etc/caddy/Caddyfile <<CADDY
-{
-    auto_https disable_redirects
-}
-
-$WHISPERA_DOMAIN {
-    reverse_proxy 127.0.0.1:8444 {
-        transport http {
-            versions h2c
-        }
-    }
-}
-
-http://127.0.0.1:8081 {
-    root * /var/www/whispera-decoy
-    file_server
-}
-CADDY
+    if [[ -f /var/www/whispera-decoy/index.html ]]; then
+        log_info "Static decoy site populated in /var/www/whispera-decoy"
+    else
+        log_warn "Decoy site population failed on first run — will retry on next timer tick (built-in fallback decoy active)"
+    fi
 
     fw_allow_port 443 tcp
-    systemctl enable caddy >/dev/null 2>&1
-    if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
-        systemctl restart caddy
-        log_success "Caddy front configured for $WHISPERA_DOMAIN (auto-TLS via Let's Encrypt, TLS-ALPN-01 on 443)"
-        log_info "Issue client keys with SNI/addr = $WHISPERA_DOMAIN, e.g.: whispera create-key -sni $WHISPERA_DOMAIN"
-    else
-        log_warn "Caddyfile validation failed — check /etc/caddy/Caddyfile"
+
+    if [[ -n "${WHISPERA_DOMAIN:-}" ]]; then
+        local SERVER_IP RESOLVED
+        SERVER_IP=$(get_public_ip)
+        RESOLVED=$(getent hosts "$WHISPERA_DOMAIN" 2>/dev/null | awk '{print $1}' | head -n1)
+        if [[ -n "$RESOLVED" && -n "$SERVER_IP" && "$RESOLVED" != "$SERVER_IP" ]]; then
+            log_warn "DNS: $WHISPERA_DOMAIN resolves to $RESOLVED but this server is $SERVER_IP — ACME cert issuance will fail until the A-record points here"
+        elif [[ -z "$RESOLVED" ]]; then
+            log_warn "DNS: $WHISPERA_DOMAIN does not resolve yet — set the A-record to $SERVER_IP so ACME can issue a certificate"
+        fi
+        fw_allow_port 80 tcp
+        log_success "Self-steal domain mode ready for $WHISPERA_DOMAIN (built-in ACME on :80/:443 + decoy_dir /var/www/whispera-decoy)"
+        log_info "To use your own nginx TLS decoy instead, point decoy_origin to https://127.0.0.1:8443 in $CONF_PATH/config.yaml"
     fi
 }
 
@@ -1692,8 +1558,7 @@ main() {
     setup_network
     setup_firewall
     setup_systemd
-    [[ -z "${WHISPERA_DOMAIN:-}" ]] && setup_nginx_proxy
-    setup_caddy_front
+    setup_decoy_site
 
     _enable_whispera_in_config
     refresh_config

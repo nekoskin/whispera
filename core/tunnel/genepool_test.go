@@ -69,7 +69,7 @@ func TestAutoEvolveActivatesAfterFailuresAndLocksWinner(t *testing.T) {
 		t.Fatalf("shape mismatch: dialer=%+v gene=%+v", dialer.lastShape, g)
 	}
 
-	observeGene(netKey, g, true, 50*time.Millisecond, protocol.SymptomOK, protocol.WireNoSignature)
+	observeGene(netKey, nil, 3, g, true, 50*time.Millisecond, protocol.SymptomOK, protocol.WireNoSignature)
 	if !hasEvolvedWinner(netKey, true) {
 		t.Fatal("expected winning evolved gene after successful handshake")
 	}

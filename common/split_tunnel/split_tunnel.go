@@ -45,6 +45,7 @@ type SplitTunnelManager struct {
 	cached    CachedFunc
 	verdicts  *verdictCache
 	pending   map[string]bool
+	geosite *GeoSiteSet
 }
 
 type idxRange struct {
@@ -70,6 +71,7 @@ type ruleSnapshot struct {
 	keyword   []kwRule
 	ranges    []idxRange
 	direct    []bool
+	geoSite *GeoSiteSet
 }
 
 type ResolveFunc func(ctx context.Context, host string) ([]net.IP, error)
@@ -245,6 +247,7 @@ func (stm *SplitTunnelManager) publishLocked() {
 		enabled:   stm.config.Enabled,
 		byCountry: stm.byCountry,
 		geo:       stm.geo,
+		geoSite:   stm.geosite,
 		resolve:   stm.resolve,
 		cached:    stm.cached,
 		suffix:    make(map[string]int),
@@ -481,11 +484,18 @@ func (stm *SplitTunnelManager) bypassIP(snap *ruleSnapshot, ip net.IP) bool {
 	return false
 }
 
-func (stm *SplitTunnelManager) SetGeoIP(geo *GeoIPSet) {
+func (stm *SplitTunnelManager) SetGeoIP(gs *GeoIPSet) {
 	stm.mu.Lock()
-	stm.geo = geo
+	stm.geo = gs
 	stm.publishLocked()
 	stm.mu.Unlock()
+}
+
+func (stm *SplitTunnelManager) SetGeoSite(gs *GeoSiteSet) {
+    stm.mu.Lock()
+    stm.geosite = gs
+    stm.publishLocked()
+    stm.mu.Unlock()
 }
 
 func (stm *SplitTunnelManager) bypassHost(snap *ruleSnapshot, hostname string) bool {
@@ -521,7 +531,12 @@ func (stm *SplitTunnelManager) bypassHostReason(snap *ruleSnapshot, hostname str
 	if best >= 0 {
 		return snap.direct[best], false
 	}
-	return stm.byCountryVerdict(snap, hostname), true
+	
+	if snap.byCountry && snap.geoSite != nil && snap.geoSite.Contains(hostname) {
+		return true, false
+	}
+
+	return false, false
 }
 
 func (stm *SplitTunnelManager) byCountryVerdict(snap *ruleSnapshot, hostname string) bool {

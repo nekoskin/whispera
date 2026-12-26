@@ -16,7 +16,7 @@ import (
 )
 
 func ensureWhisperaServerCert(sc *config.ServerConfig) {
-	if sc.Whispera.TLSCert != "" {
+	if sc.Whispera.TLSCert != "" || sc.Whispera.Domain != "" {
 		return
 	}
 

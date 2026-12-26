@@ -6,12 +6,6 @@ import (
 	"encoding/base64"
 	"flag"
 	"fmt"
-	"github.com/nekoskin/whispera/common/fsown"
-	"github.com/nekoskin/whispera/common/ipdetect"
-	"github.com/nekoskin/whispera/core/apiserver"
-	"github.com/nekoskin/whispera/core/config"
-	"github.com/nekoskin/whispera/core/protocol"
-	"github.com/nekoskin/whispera/core/protocol/fingerprint"
 	"net"
 	"os"
 	"regexp"
@@ -19,6 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nekoskin/whispera/common/fsown"
+	"github.com/nekoskin/whispera/common/ipdetect"
+	"github.com/nekoskin/whispera/core/apiserver"
+	"github.com/nekoskin/whispera/core/config"
+	"github.com/nekoskin/whispera/core/protocol"
+	"github.com/nekoskin/whispera/core/protocol/fingerprint"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -190,7 +191,7 @@ type whisperaKeyPlan struct {
 }
 
 func planWhisperaKey(sc *config.ServerConfig, sniFlag, domainFlag, selfCertFlag, ownDomainFlag, fingerprintFlag string) (whisperaKeyPlan, error) {
-	plan := whisperaKeyPlan{domainMode: sc.Whispera.BackendH2CAddr != ""}
+	plan := whisperaKeyPlan{domainMode: sc.Whispera.PlainListenAddr != "" || sc.Whispera.Domain != ""}
 	switch strings.ToLower(ownDomainFlag) {
 	case "enable":
 		plan.domainMode = true
@@ -215,7 +216,7 @@ func planWhisperaKey(sc *config.ServerConfig, sniFlag, domainFlag, selfCertFlag,
 	}
 	if plan.sni == "" {
 		if plan.domainMode {
-			return plan, fmt.Errorf("domain/Caddy mode needs a domain: pass -domain <real-domain>, or set whispera.domain in the config")
+			return plan, fmt.Errorf("domain mode needs a domain: pass -domain <real-domain>, or set whispera.domain in the config")
 		}
 		return plan, fmt.Errorf("-sni <real-domain> is required: no whispera.domain in the config to fall back to")
 	}
@@ -325,6 +326,8 @@ type createKeyFlags struct {
 	selfCert      string
 	ownDomain     string
 	domain        string
+	front         string
+	pollPath      string
 	dropECH       bool
 }
 
@@ -336,14 +339,16 @@ func parseCreateKeyFlags(args []string) *createKeyFlags {
 	fs.IntVar(&f.quicPort, "quic-port", 0, "Dedicated QUIC port for this user (only with -quic enable; 0 = reuse whispera.quic_listen_addr's port)")
 	fs.StringVar(&f.cfgPath, "config", config.ConfigFile, "Path to config.yaml")
 	fs.StringVar(&f.quic, "quic", "disable", "Carry the whispera tunnel over QUIC instead of TCP (enable/disable, only applies to -transport whispera)")
-	fs.StringVar(&f.transport, "transport", "whispera", "Base transport for this key: whispera, grpc, or yadisk")
+	fs.StringVar(&f.transport, "transport", "whispera", "Base transport for this key: whispera, http-poll, grpc, or yadisk")
 	fs.StringVar(&f.yadiskToken, "yadisk-token", "", "Yandex.Disk OAuth token (only with -transport yadisk; saved to server config if not already set there)")
 	fs.StringVar(&f.yadiskSession, "yadisk-session", "", "Yandex.Disk session/folder id (only with -transport yadisk; auto-generated if empty)")
-	fs.StringVar(&f.sni, "sni", "", "Clone this real domain's TLS certificate and present it via SNI for this key (only with -transport whispera; required unless whispera.domain is set in the server config)")
+	fs.StringVar(&f.sni, "sni", "", "TLS SNI domain (for -transport whispera: cloned cert; for -transport http-poll: CDN/fronting SNI)")
 	fs.StringVar(&f.fingerprint, "fingerprint", "chrome", "TLS fingerprint for the tunnel ClientHello, a named uTLS profile: chrome, chrome_120, chrome_115, firefox, firefox_120, safari, ios, android, edge, random")
 	fs.StringVar(&f.selfCert, "self-cert", "", "Clone a self-signed cert for the SNI and pin it in the key (enable/disable; default: auto from server config)")
-	fs.StringVar(&f.ownDomain, "own-domain", "", "Key targets a Caddy + real-domain front: SNI/addr = the domain, no cert pin (enable/disable; default: auto from server config)")
-	fs.StringVar(&f.domain, "domain", "", "Real domain for -own-domain mode (Caddy front); addr and SNI of the key are set to this. Empty = whispera.domain from config")
+	fs.StringVar(&f.ownDomain, "own-domain", "", "Key targets your own domain: SNI/addr = the domain, no cert pin (enable/disable; default: auto from server config)")
+	fs.StringVar(&f.domain, "domain", "", "Real domain or CDN host for -own-domain / -transport http-poll. Empty = whispera.domain from config")
+	fs.StringVar(&f.front, "front", "", "HTTP Host header for -transport http-poll (optional; enables Domain Fronting when different from -sni/-domain)")
+	fs.StringVar(&f.pollPath, "poll-path", "", "HTTP endpoint path for -transport http-poll (default: /api/v1/sync)")
 	fs.BoolVar(&f.dropECH, "dropech", false, "Strip the ECH extension from this key's ClientHello. Off by default: real Chrome sends ECH GREASE, so removing it makes the hello less ordinary. Turn on only where hellos carrying ECH are blocked")
 	fs.Parse(args)
 	return f
@@ -366,11 +371,14 @@ func (f *createKeyFlags) validate() error {
 		return fmt.Errorf("-quic must be \"enable\" or \"disable\", got %q", f.quic)
 	}
 	switch strings.ToLower(f.transport) {
-	case "whispera", "grpc", "yadisk":
+	case "whispera", "http-poll", "grpc", "yadisk":
 	default:
-		return fmt.Errorf("-transport must be \"whispera\", \"grpc\" or \"yadisk\", got %q", f.transport)
+		return fmt.Errorf("-transport must be \"whispera\", \"http-poll\", \"grpc\" or \"yadisk\", got %q", f.transport)
 	}
 	if err := validateHostnameFlag("-sni", f.sni); err != nil {
+		return err
+	}
+	if err := validateHostnameFlag("-front", f.front); err != nil {
 		return err
 	}
 	return validateHostnameFlag("-domain", f.domain)
@@ -448,6 +456,9 @@ func printClientConfig(user, serverAddr, privateKey, publicKey, transport, uri s
 	fmt.Printf("Public Key:  %s\n", publicKey)
 
 	switch transport {
+	case "http-poll":
+		fmt.Printf("Transport:   http-poll over HTTPS (%s, sni=%s, host=%s, path=%s)\n",
+			whisperaOpts.Addr, whisperaOpts.SNI, whisperaOpts.FrontHost, whisperaOpts.HTTPPollPath)
 	case "grpc":
 		fmt.Printf("Transport:   grpc (%s)\n", altOpts.GRPCAddr)
 	case "yadisk":
@@ -553,20 +564,55 @@ func RunCreateKeyCmd() {
 	}
 	altOpts := altTransportOptions(transport, serverHost, f.port, sc)
 
+	keyTransport := "whispera"
+	if transport == "http-poll" {
+		keyTransport = "http-poll"
+		cdnHost := f.domain
+		if cdnHost == "" {
+			cdnHost = sc.Whispera.Domain
+		}
+		if cdnHost == "" {
+			cdnHost = serverHost
+		}
+		sni := f.sni
+		if sni == "" {
+			sni = cdnHost
+		}
+		frontHost := f.front
+		if frontHost == "" {
+			frontHost = cdnHost
+		}
+		pollPath := f.pollPath
+		if pollPath == "" {
+			pollPath = sc.Whispera.HTTPPollPath
+		}
+		if pollPath == "" {
+			pollPath = protocol.DefaultHTTPPollPath
+		}
+		serverAddr = net.JoinHostPort(cdnHost, strconv.Itoa(f.port))
+		whisperaOpts = apiserver.WhisperaKeyOptions{
+			Addr:         serverAddr,
+			SNI:          sni,
+			FrontHost:    frontHost,
+			HTTPPollPath: pollPath,
+			Fingerprint:  f.fingerprint,
+		}
+	}
+
 	if transport == "whispera" {
 		addrHost, addrPort := serverHost, strconv.Itoa(f.port)
 		if plan.domainMode {
 			_, frontPort, _ := net.SplitHostPort(sc.Whispera.ListenAddr)
 			addrHost, addrPort = plan.sni, frontPort
 			serverAddr = net.JoinHostPort(addrHost, addrPort)
-			fmt.Printf("Domain/Caddy mode: key SNI/addr = %s, no cert pin (real cert expected on the front)\n", plan.sni)
+			fmt.Printf("Domain mode: key SNI/addr = %s, no cert pin (real cert expected on the front)\n", plan.sni)
 		}
 		whisperaOpts.Addr = net.JoinHostPort(addrHost, addrPort)
 		whisperaOpts.QUICAddr = resolveWhisperaQUICAddr(f.quicEnabled(), sc, cfgProvider, f.cfgPath, f.quicPort, serverHost)
 		warnListenPortConflict(sc)
 	}
 
-	connectionURI, err := apiserver.CLIBuildConnectionKey(f.user, serverAddr, serverPubKeyB64, "whispera", whisperaOpts, altOpts)
+	connectionURI, err := apiserver.CLIBuildConnectionKey(f.user, serverAddr, serverPubKeyB64, keyTransport, whisperaOpts, altOpts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to build connection key: %v\n", err)
 		os.Exit(1)

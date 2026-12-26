@@ -159,11 +159,11 @@ func initOptional(m *lifecycle.Manager, sc *config.ServerConfig, ctx context.Con
 		}
 	}
 
-	if sc.Whispera.Enabled {
+	if sc.Whispera.Enabled && sc.Whispera.PlainListenAddr == "" {
 		ensureWhisperaServerCert(sc)
 	}
 
-	if sc.Whispera.Enabled && (sc.Whispera.TLSCert != "" || sc.Whispera.Domain != "") {
+	if sc.Whispera.Enabled && (sc.Whispera.TLSCert != "" || sc.Whispera.Domain != "" || sc.Whispera.PlainListenAddr != "") {
 		initWhispera(m, sc, ctx)
 	}
 

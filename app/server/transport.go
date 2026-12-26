@@ -59,14 +59,16 @@ func serveWhisperaConn(ac protocol.AcceptedConn) {
 
 func initWhispera(m *lifecycle.Manager, sc *config.ServerConfig, ctx context.Context) {
 	cCfg := &protocol.ServerConfig{
-		ListenAddr:     sc.Whispera.ListenAddr,
-		BackendH2CAddr: sc.Whispera.BackendH2CAddr,
+		ListenAddr:      sc.Whispera.ListenAddr,
+		PlainListenAddr: sc.Whispera.PlainListenAddr,
 		TLSCert:        sc.Whispera.TLSCert,
 		TLSKey:         sc.Whispera.TLSKey,
 		Domain:         sc.Whispera.Domain,
 		DecoyCertDir:   whisperaDecoyCertDir,
 		ACMEDir:        sc.Whispera.ACMEDir,
 		DecoyOrigin:    sc.Whispera.DecoyOrigin,
+		DecoyDir:       sc.Whispera.DecoyDir,
+		HTTPPollPath:   sc.Whispera.HTTPPollPath,
 		GetUsers:       registeredWhisperaUsers,
 		UsersVersion:   apiserver.UserStoreVersion,
 		OnConn:         serveWhisperaConn,

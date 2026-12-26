@@ -112,9 +112,46 @@ func openCapture(iface string) (*pcap.Handle, error) {
 	return inactive.Activate()
 }
 
+type safePcapHandle struct {
+	mu     sync.Mutex
+	h      *pcap.Handle
+	closed bool
+}
+
+func (s *safePcapHandle) write(b []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.h == nil {
+		return net.ErrClosed
+	}
+	return s.h.WritePacketData(b)
+}
+
+func (s *safePcapHandle) setFilter(f string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.h == nil {
+		return net.ErrClosed
+	}
+	return s.h.SetBPFFilter(f)
+}
+
+func (s *safePcapHandle) close() {
+	s.mu.Lock()
+	if s.closed || s.h == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	h := s.h
+	s.h = nil
+	s.mu.Unlock()
+	h.Close()
+}
+
 type captureSession struct {
 	mu          sync.Mutex
-	handle      *pcap.Handle
+	handle      *safePcapHandle
 	device      string
 	ips         []net.IP
 	filter      string
@@ -159,7 +196,6 @@ func StartPcap(cfg PcapConfig) error {
 	} else {
 		sharedWire.setPhantom(ttl, false)
 	}
-	stdlog.Printf("[PCAP] capturing on %s (%s)", iface, c.filter)
 	return nil
 }
 
@@ -172,18 +208,20 @@ func (c *captureSession) openLocked(device string) error {
 		h.Close()
 		return fmt.Errorf("filter %q: %w", c.filter, err)
 	}
-	if c.handle != nil {
-		c.handle.Close()
-	}
-	c.handle, c.device, c.ips = h, device, deviceIPs(device)
+	sh := &safePcapHandle{h: h}
+	old := c.handle
+	c.handle, c.device, c.ips = sh, device, deviceIPs(device)
 	sharedWire.linkTo(h.LinkType())
-	sharedWire.setInjector(func(b []byte) error { return h.WritePacketData(b) })
-	go c.read(h, c.logPackets)
+	sharedWire.setInjector(func(b []byte) error { return sh.write(b) })
+	if old != nil {
+		old.close()
+	}
+	go c.read(sh, h, c.logPackets)
 	return nil
 }
 
-func (c *captureSession) read(h *pcap.Handle, logPackets bool) {
-	defer h.Close()
+func (c *captureSession) read(sh *safePcapHandle, h *pcap.Handle, logPackets bool) {
+	defer sh.close()
 	src := gopacket.NewPacketSource(h, h.LinkType())
 	src.DecodeOptions = gopacket.DecodeOptions{Lazy: true, NoCopy: true}
 	for pkt := range src.Packets() {
@@ -200,8 +238,10 @@ func (c *captureSession) follow(local, remote *net.TCPAddr) {
 	if !c.fixedFilter {
 		if endpoints, added := addEndpoint(c.endpoints, remote.String()); added {
 			c.endpoints, c.filter = endpoints, endpointFilter(endpoints)
-			if err := c.handle.SetBPFFilter(c.filter); err != nil {
-				stdlog.Printf("[PCAP] filter update failed for %s: %v", remote, err)
+			if c.handle != nil {
+				if err := c.handle.setFilter(c.filter); err != nil {
+					stdlog.Printf("[PCAP] filter update failed for %s: %v", remote, err)
+				}
 			}
 		}
 	}

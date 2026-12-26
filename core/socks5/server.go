@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -124,18 +125,24 @@ func (s *SOCKS5Server) ListenAndServe() error {
 		listener.Close()
 	}()
 
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			s.mu.RLock()
 			closed := s.closed
 			s.mu.RUnlock()
-			if closed {
+			if closed || errors.Is(err, net.ErrClosed) {
 				return net.ErrClosed
 			}
 			s.log.Error("Failed to accept connection: %v", err)
+			time.Sleep(backoff)
+			if backoff < time.Second {
+				backoff *= 2
+			}
 			continue
 		}
+		backoff = 5 * time.Millisecond
 
 		go s.handleConnection(conn)
 	}
@@ -157,7 +164,9 @@ func (s *SOCKS5Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			s.log.Error("PANIC in handleConnection: %v\n%s", r, debug.Stack())
+			stack := debug.Stack()
+			stdlog.Printf("[Error] proxy/socks5: PANIC in handleConnection: %v\n%s", r, stack)
+			s.log.Error("PANIC in handleConnection: %v\n%s", r, stack)
 		}
 	}()
 
@@ -175,8 +184,6 @@ func (s *SOCKS5Server) handleConnection(conn net.Conn) {
 	conn.SetDeadline(time.Time{})
 
 	if addr == "" {
-		buf := make([]byte, 1)
-		_, _ = conn.Read(buf)
 		return
 	}
 
@@ -462,6 +469,8 @@ func (s *SOCKS5Server) handleUDPAssociate(conn net.Conn, atyp byte) (string, uin
 		s.sendReply(conn, socks5ReplyGeneralFailure, nil, 0)
 		return "", 0, fmt.Errorf("failed to create UDP listener: %w", err)
 	}
+	_ = udpListener.SetReadBuffer(1 << 20)
+	_ = udpListener.SetWriteBuffer(1 << 20)
 
 	localAddr := udpListener.LocalAddr().(*net.UDPAddr)
 
@@ -473,10 +482,11 @@ func (s *SOCKS5Server) handleUDPAssociate(conn net.Conn, atyp byte) (string, uin
 		return "", 0, err
 	}
 
+	conn.SetDeadline(time.Time{})
 	if s.udpRelayHandler != nil {
-		go s.udpRelayHandler(udpListener, conn)
+		s.udpRelayHandler(udpListener, conn)
 	} else {
-		go s.handleUDPRelay(udpListener, conn)
+		s.handleUDPRelay(udpListener, conn)
 	}
 
 	return "", 0, nil
@@ -485,14 +495,19 @@ func (s *SOCKS5Server) handleUDPAssociate(conn net.Conn, atyp byte) (string, uin
 func (s *SOCKS5Server) handleUDPRelay(udpListener *net.UDPConn, tcpConn net.Conn) {
 	defer func() {
 		if r := recover(); r != nil {
-			s.log.Error("PANIC in socks5 udp relay: %v\n%s", r, debug.Stack())
+			stack := debug.Stack()
+			stdlog.Printf("[Error] proxy/socks5: PANIC in udp relay: %v\n%s", r, stack)
+			s.log.Error("PANIC in socks5 udp relay: %v\n%s", r, stack)
 			udpListener.Close()
 		}
 	}()
 	defer udpListener.Close()
+	defer tcpConn.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			s.log.Error("PANIC in handleUDPRelay: %v\n%s", r, debug.Stack())
+			stack := debug.Stack()
+			stdlog.Printf("[Error] proxy/socks5: PANIC in handleUDPRelay: %v\n%s", r, stack)
+			s.log.Error("PANIC in handleUDPRelay: %v\n%s", r, stack)
 		}
 	}()
 
@@ -502,8 +517,12 @@ func (s *SOCKS5Server) handleUDPRelay(udpListener *net.UDPConn, tcpConn net.Conn
 
 	go func() {
 		oneByte := make([]byte, 1)
-		tcpConn.Read(oneByte)
-		udpListener.Close()
+		for {
+			if _, err := tcpConn.Read(oneByte); err != nil {
+				udpListener.Close()
+				return
+			}
+		}
 	}()
 
 	for {

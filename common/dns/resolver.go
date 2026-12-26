@@ -87,6 +87,12 @@ func NewResolver(cfg *Config) *Resolver {
 	return r
 }
 
+func (r *Resolver) clearDNSCache() {
+	if r != nil && r.cache != nil {
+		r.cache.Clear()
+	}
+}
+
 // resolveShared runs one upstream query per domain at a time; everyone else
 // waits for it and takes the same answer.
 func (r *Resolver) resolveShared(ctx context.Context, domain string) ([]net.IP, error) {
