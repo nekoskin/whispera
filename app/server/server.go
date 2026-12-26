@@ -37,7 +37,7 @@ const (
 	whisperaIdentityFile = config.IdentityFile
 )
 
-var Version = "0.9.14"
+var Version = "0.9.15"
 
 func buildCommit() string {
 	info, ok := rtdebug.ReadBuildInfo()
