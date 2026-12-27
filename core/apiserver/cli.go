@@ -90,6 +90,7 @@ func CLIUpsertUser(username string) (privateKeyB64, publicKeyB64 string, err err
 }
 
 type WhisperaKeyOptions struct {
+	Name         string
 	Addr         string
 	SNI          string
 	FrontHost    string
@@ -136,6 +137,7 @@ func CLIBuildConnectionKey(username, serverAddr, serverPubKeyB64, transport stri
 	ck := config.ConnectionKey{
 		Version:          2,
 		KeyID:            generateKeyID(),
+		Name:             whispera.Name,
 		Server:           serverAddr,
 		PSK:              user.PrivateKey,
 		ServerPub:        serverPubKeyB64,

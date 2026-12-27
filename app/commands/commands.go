@@ -328,6 +328,7 @@ type createKeyFlags struct {
 	domain        string
 	front         string
 	pollPath      string
+	name          string
 	dropECH       bool
 }
 
@@ -349,6 +350,7 @@ func parseCreateKeyFlags(args []string) *createKeyFlags {
 	fs.StringVar(&f.domain, "domain", "", "Real domain or CDN host for -own-domain / -transport http-poll. Empty = whispera.domain from config")
 	fs.StringVar(&f.front, "front", "", "HTTP Host header for -transport http-poll (optional; enables Domain Fronting when different from -sni/-domain)")
 	fs.StringVar(&f.pollPath, "poll-path", "", "HTTP endpoint path for -transport http-poll (default: /api/v1/sync)")
+	fs.StringVar(&f.name, "name", "", "Display name embedded in the key (e.g. 'БС cdn'), shown by clients")
 	fs.BoolVar(&f.dropECH, "dropech", false, "Strip the ECH extension from this key's ClientHello. Off by default: real Chrome sends ECH GREASE, so removing it makes the hello less ordinary. Turn on only where hellos carrying ECH are blocked")
 	fs.Parse(args)
 	return f
@@ -611,6 +613,8 @@ func RunCreateKeyCmd() {
 		whisperaOpts.QUICAddr = resolveWhisperaQUICAddr(f.quicEnabled(), sc, cfgProvider, f.cfgPath, f.quicPort, serverHost)
 		warnListenPortConflict(sc)
 	}
+
+	whisperaOpts.Name = strings.TrimSpace(f.name)
 
 	connectionURI, err := apiserver.CLIBuildConnectionKey(f.user, serverAddr, serverPubKeyB64, keyTransport, whisperaOpts, altOpts)
 	if err != nil {

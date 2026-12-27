@@ -88,17 +88,36 @@ func ParseConnectionKey(key string) (*ConnectionKey, error) {
 		return nil, fmt.Errorf("key: %s is another proxy's format, not a whispera key", schemeOf(key))
 	}
 
+	fragName := ""
+	if idx := strings.IndexByte(key, '#'); idx >= 0 {
+		rawFrag := strings.TrimSpace(key[idx+1:])
+		if unesc, err := url.QueryUnescape(rawFrag); err == nil {
+			fragName = unesc
+		} else {
+			fragName = rawFrag
+		}
+		key = strings.TrimSpace(key[:idx])
+	}
+
 	if strings.HasPrefix(key, "whispera://") && strings.Contains(key, "?") {
 		u, err := url.Parse(key)
 		if err != nil {
 			return nil, fmt.Errorf("invalid URL key format: %w", err)
 		}
-		return parseWhisperaURLKey(u)
+		ck, err := parseWhisperaURLKey(u)
+		if err == nil && ck.Name == "" && fragName != "" {
+			ck.Name = fragName
+		}
+		return ck, err
 	}
 
 	key = strings.TrimPrefix(key, "whispera://")
 	key = strings.TrimPrefix(key, "wpn://")
-	return parseBase64ConnKey(key)
+	ck, err := parseBase64ConnKey(key)
+	if err == nil && ck.Name == "" && fragName != "" {
+		ck.Name = fragName
+	}
+	return ck, err
 }
 
 func applyConnKeyDefaults(ck *ConnectionKey) {
